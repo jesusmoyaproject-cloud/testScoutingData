@@ -7,14 +7,18 @@ from ball.postprocess import run_ball_postprocess
 from player.infer import run_player_inference
 from player.postprocess import run_player_postprocess
 from homography.infer import run_homography_inference
+from combined.pipeline import run_combined_2d_pipeline
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="ScoutingData Video Inference Pipeline")
     parser.add_argument("--config", required=True, help="Ruta al archivo .yaml (openvino.yaml, pt.yaml, engine.yaml)")
-    parser.add_argument("--task", required=True, choices=["ball", "player", "homography"], help="Módulo a ejecutar")
+    parser.add_argument("--task", required=True, choices=["ball", "player", "homography", "all"], help="Módulo a ejecutar ('all' combina los 3 en plano 2D)")
     parser.add_argument("--video", default=None, help="Sobreescribe la ruta del video definida en el YAML")
     parser.add_argument("--model", default=None, help="Sobreescribe la ruta del modelo definida en el YAML")
+    parser.add_argument("--ball-model", default=None, help="Sobreescribe el modelo de balón (para --task all)")
+    parser.add_argument("--player-model", default=None, help="Sobreescribe el modelo de jugadores (para --task all)")
+    parser.add_argument("--homography-model", default=None, help="Sobreescribe el modelo de homografía (para --task all)")
     parser.add_argument("--output-dir", default=None, help="Sobreescribe el directorio de salida")
     parser.add_argument("--max-frames", type=int, default=None, help="Límite de frames (-1 para procesar todo el video)")
     parser.add_argument("--frame-stride", "--stride", dest="frame_stride", type=int, default=None, help="Procesar cada N frames (1 = todos)")
@@ -33,6 +37,9 @@ def main() -> None:
         max_frames_override=args.max_frames,
         device_override=args.device,
         frame_stride_override=args.frame_stride,
+        ball_model_override=args.ball_model,
+        player_model_override=args.player_model,
+        homography_model_override=args.homography_model,
     )
 
     print(f"=== Ejecutando task='{args.task}' | profile='{cfg.get('name')}' | device='{cfg.get('device')}' ===")
@@ -49,8 +56,10 @@ def main() -> None:
         if cfg.get("player", {}).get("run_postprocess", True):
             pp_metrics = run_player_postprocess(cfg, Path(metrics["csv_player"]))
             metrics["postprocess"] = pp_metrics
-    else:
+    elif args.task == "homography":
         metrics = run_homography_inference(cfg)
+    else:
+        metrics = run_combined_2d_pipeline(cfg)
 
     metrics["task"] = args.task
     metrics["profile"] = cfg.get("name")
