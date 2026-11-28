@@ -86,7 +86,7 @@ class HomographyStabilizer:
 
     def __init__(
         self,
-        max_jump_px: float = 35.0,
+        max_jump_px: float = 45.0,
         max_geom_err_m: float = 2.5,
         ema_alpha_min: float = 0.25,
         ema_alpha_max: float = 0.70,
@@ -94,8 +94,8 @@ class HomographyStabilizer:
         max_hold_frames: int = 2,
         h_ema_alpha: float = 0.45,
         kpt_ema_alpha: float = 0.45,
-        max_h_center_jump_m: float = 12.0,
-        scene_cut_diff_thresh: float = 35.0,
+        max_h_center_jump_m: float = 15.0,
+        scene_cut_diff_thresh: float = 22.0,
         frame_stride: int = 1,
     ) -> None:
         self.max_jump_px = max_jump_px
@@ -134,58 +134,59 @@ class HomographyStabilizer:
         self._prev_gray_small = gray
         return is_cut
 
-    def _geom_error_against_prev_h(self, raw_x: float, raw_y: float, real_x_m: float, real_y_m: float) -> float | None:
-        """Mide el error en metros contra la homografía suavizada previa."""
-        if self._smooth_h is None:
-            return None
-        pt = np.array([[[raw_x, raw_y]]], dtype=np.float32)
-        proj = cv2.perspectiveTransform(pt, self._smooth_h).reshape(2)
-        if not np.all(np.isfinite(proj)):
-            return None
-        return float(np.hypot(proj[0] - real_x_m, proj[1] - real_y_m))
-
     def update_keypoints(
         self,
         frame_idx: int,
         raw_records: list[dict[str, Any]],
         specs_by_idx: dict[int, Any],
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """Pasada 1: filtra derivas geométricas contra H y saltos bruscos en píxeles."""
-        active_records: list[dict[str, Any]] = []
-        outlier_records: list[dict[str, Any]] = []
-
-        h_recent_gap = max(5, 2 * self.frame_stride)
-        h_recent = self._smooth_h is not None and self._last_h_frame is not None and (frame_idx - self._last_h_frame) <= h_recent_gap
+        """Pasada 1: usa RANSAC por frame para validar geometría y filtra saltos individuales."""
+        if not raw_records:
+            return [], []
 
         for rec in raw_records:
-            kpt_id = int(rec["keypoint_idx"])
-            raw_x = float(rec["det_x_px"])
-            raw_y = float(rec["det_y_px"])
-            conf = float(rec["confidence"])
-
-            rec["raw_x_px"] = raw_x
-            rec["raw_y_px"] = raw_y
+            rec["raw_x_px"] = float(rec["det_x_px"])
+            rec["raw_y_px"] = float(rec["det_y_px"])
             rec["is_outlier"] = False
             rec["source"] = "detected"
 
-            if h_recent:
-                geom_err = self._geom_error_against_prev_h(raw_x, raw_y, rec["real_x_m"], rec["real_y_m"])
-                if geom_err is not None and geom_err > self.max_geom_err_m:
-                    rec["is_outlier"] = True
-                    rec["source"] = "rejected_geom"
-                    outlier_records.append(rec)
-                    continue
+        # 1. Consenso geométrico del propio frame con RANSAC (evita bloqueo por H obsoleta)
+        inlier_flags: list[bool] = [True] * len(raw_records)
+        if len(raw_records) >= 4:
+            src_all = np.array([[r["raw_x_px"], r["raw_y_px"]] for r in raw_records], dtype=np.float32)
+            dst_all = np.array([[r["real_x_m"], r["real_y_m"]] for r in raw_records], dtype=np.float32)
+            h_frame, inlier_mask = compute_homography(
+                src_all, dst_all, ransac_thresh_m=self.max_geom_err_m, refine_inliers=True
+            )
+            if h_frame is not None and inlier_mask is not None and int(inlier_mask.sum()) >= 4:
+                inlier_flags = [bool(v) for v in inlier_mask]
+
+        active_records: list[dict[str, Any]] = []
+        outlier_records: list[dict[str, Any]] = []
+
+        for rec, is_geom_ok in zip(raw_records, inlier_flags):
+            kpt_id = int(rec["keypoint_idx"])
+            raw_x = rec["raw_x_px"]
+            raw_y = rec["raw_y_px"]
+            conf = float(rec["confidence"])
+
+            if not is_geom_ok:
+                rec["is_outlier"] = True
+                rec["source"] = "rejected_geom"
+                outlier_records.append(rec)
+                continue
 
             prev = self._tracks.get(kpt_id)
             if prev is not None:
                 dt = max(1, frame_idx - prev.last_frame)
-                if dt <= max(8, 3 * self.frame_stride):
+                if dt <= max(6, 3 * self.frame_stride):
                     step_dt = dt / self.frame_stride
                     pred_x = prev.x_px + prev.vx_px * min(dt, 2 * self.frame_stride)
                     pred_y = prev.y_px + prev.vy_px * min(dt, 2 * self.frame_stride)
                     jump = float(np.hypot(raw_x - pred_x, raw_y - pred_y))
-                    allowed_jump = self.max_jump_px * (1.0 + 0.35 * max(0.0, step_dt - 1.0))
-                    if jump > allowed_jump:
+                    allowed_jump = self.max_jump_px * (1.0 + 0.5 * max(0.0, step_dt - 1.0))
+                    # Solo rechazar por salto si quedan >= 4 keypoints válidos o si es un salto extremo
+                    if jump > allowed_jump and len(raw_records) > 4:
                         rec["is_outlier"] = True
                         rec["source"] = "rejected_jump"
                         outlier_records.append(rec)
@@ -225,24 +226,15 @@ class HomographyStabilizer:
         candidate_h: np.ndarray | None,
         frame_shape: tuple[int, int],
     ) -> np.ndarray | None:
-        """Actualiza referencia causal de H para el gate geométrico de la pasada 1."""
-        h_img, w_img = frame_shape
-        center_px = np.array([[[w_img / 2.0, h_img / 2.0]]], dtype=np.float32)
-
+        """Actualiza referencia causal de H."""
         if candidate_h is None:
             if self._smooth_h is not None and self._last_h_frame is not None:
-                if frame_idx - self._last_h_frame <= self.max_hold_frames:
+                if frame_idx - self._last_h_frame <= max(self.max_hold_frames, 2 * self.frame_stride):
                     return self._smooth_h.copy()
             return None
 
         cand_norm = candidate_h / (candidate_h[2, 2] if abs(candidate_h[2, 2]) > 1e-8 else 1.0)
-        if self._smooth_h is not None and self._last_h_frame is not None and (frame_idx - self._last_h_frame) <= 5:
-            prev_c = cv2.perspectiveTransform(center_px, self._smooth_h).reshape(2)
-            curr_c = cv2.perspectiveTransform(center_px, cand_norm).reshape(2)
-            center_shift = float(np.linalg.norm(curr_c - prev_c))
-            if center_shift > self.max_h_center_jump_m * max(1, frame_idx - self._last_h_frame):
-                return self._smooth_h.copy()
-
+        if self._smooth_h is not None and self._last_h_frame is not None and (frame_idx - self._last_h_frame) <= max(5, 2 * self.frame_stride):
             blended = self.h_ema_alpha * cand_norm + (1.0 - self.h_ema_alpha) * self._smooth_h
             blended /= blended[2, 2] if abs(blended[2, 2]) > 1e-8 else 1.0
             self._smooth_h = blended
@@ -263,7 +255,6 @@ class HomographyStabilizer:
         if n == 0:
             return
 
-        # Dividir en segmentos continuos entre cortes de cámara
         segments: list[tuple[int, int]] = []
         seg_start = 0
         for i, fd in enumerate(frames_data):
@@ -275,7 +266,6 @@ class HomographyStabilizer:
         for s_idx, e_idx in segments:
             self._smooth_segment_keypoints(frames_data, s_idx, e_idx, specs_by_idx)
 
-            # Recalcular H candidato con keypoints suavizados por doble pasado
             cand_hs: list[np.ndarray | None] = []
             for i in range(s_idx, e_idx):
                 active = frames_data[i]["active_records"]
@@ -287,7 +277,6 @@ class HomographyStabilizer:
                 else:
                     cand_hs.append(None)
 
-            # EMA doble pasado sobre la matriz H del segmento
             smooth_hs = _bidirectional_ema_matrices(cand_hs, alpha=self.h_ema_alpha)
             for offset, h_mat in enumerate(smooth_hs):
                 fd = frames_data[s_idx + offset]
@@ -327,7 +316,6 @@ class HomographyStabilizer:
             if spec is None:
                 continue
 
-            # 1. Interpolar micro-gaps (<= max_hold_frames) entre observaciones reales
             interp_positions: list[tuple[int, dict[str, Any]]] = []
             for idx_obs, (pos_i, rec_i) in enumerate(obs_list):
                 interp_positions.append((pos_i, rec_i))
@@ -364,7 +352,6 @@ class HomographyStabilizer:
                             frames_data[pos_i + g]["active_records"].append(held_rec)
                             interp_positions.append((pos_i + g, held_rec))
 
-            # 2. Aplicar EMA bidireccional sobre tramos contiguos del keypoint
             k_len = len(interp_positions)
             sub_start = 0
             while sub_start < k_len:
