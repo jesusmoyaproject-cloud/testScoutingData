@@ -1,6 +1,8 @@
 """Pipeline de inferencia de homografía: Doble Pasada + Flujo Óptico LK + EMA."""
 
 import csv
+import queue
+import threading
 import time
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
@@ -104,6 +106,42 @@ def _extract_first_keypoints(result: Any, max_kpts: int) -> Tuple[np.ndarray, np
     return xy_all, conf_all
 
 
+class ThreadedVideoWriter:
+    """Escritor MP4 asíncrono para no bloquear la inferencia ni el flujo óptico."""
+
+    def __init__(self, path: str, fps: float, size: Tuple[int, int], queue_size: int = 32) -> None:
+        self._writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), fps, size)
+        if not self._writer.isOpened():
+            raise RuntimeError(f"No se pudo abrir VideoWriter en {path}")
+        self._queue: queue.Queue[Optional[np.ndarray]] = queue.Queue(maxsize=queue_size)
+        self._error: Optional[BaseException] = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            while True:
+                item = self._queue.get()
+                if item is None:
+                    break
+                self._writer.write(item)
+        except BaseException as exc:  # pragma: no cover
+            self._error = exc
+        finally:
+            self._writer.release()
+
+    def write_frame(self, frame: np.ndarray) -> None:
+        if self._error is not None:
+            raise self._error
+        self._queue.put(frame)
+
+    def close(self) -> None:
+        self._queue.put(None)
+        self._thread.join()
+        if self._error is not None:
+            raise self._error
+
+
 def _safe_median_p95_max(values: List[float]) -> Tuple[Optional[float], Optional[float], Optional[float]]:
     if not values:
         return None, None, None
@@ -143,6 +181,7 @@ def run_homography_inference(cfg: dict[str, Any]) -> dict[str, Any]:
     pass2_secondary_thresh_px = float(homo_cfg.get("pass2_secondary_thresh_px", 6.0))
     max_ema_alpha = float(homo_cfg.get("max_ema_alpha", 0.45))
     max_consecutive_misses = int(homo_cfg.get("max_consecutive_misses", 15))
+    max_video_height = int(homo_cfg.get("max_video_height", 720))
 
     profile_name = cfg.get("name", model_format)
     csv_metrics_path = out_dir / "keypoints_metrics.csv"
@@ -162,26 +201,26 @@ def run_homography_inference(cfg: dict[str, Any]) -> dict[str, Any]:
     if max_frames is not None:
         total_frames = min(total_frames, max_frames) if total_frames else max_frames
 
-    # Panel izquierdo = cancha 2D proporcional + panel derecho = video anotado
+    # Panel izquierdo = cancha 2D proporcional + panel derecho = video anotado (tope de altura para fluidez)
+    out_h = min(fh, max_video_height) if max_video_height > 0 else fh
+    out_rw = int(round(fw * (out_h / float(fh)))) if out_h != fh else fw
     canvas_w = int(CONFIG.length * 0.1) + 100
     canvas_h = int(CONFIG.width * 0.1) + 100
-    panel_w = int(round(fh * canvas_w / canvas_h))
-    panel_size = (panel_w, fh)
+    out_panel_w = int(round(out_h * canvas_w / canvas_h))
+    panel_size = (out_panel_w, out_h)
 
     all_vertices = np.array(CONFIG.vertices, dtype=np.float32)
     panel_renderer = PitchPanelRenderer(panel_size=panel_size, all_vertices=all_vertices) if write_video else None
-    vertex_detected = sv.VertexAnnotator(color=sv.Color.from_hex("#FF1493"), radius=8)
-    vertex_projected = sv.VertexAnnotator(color=sv.Color.from_hex("#00BFFF"), radius=5)
 
-    out_video_info = sv.VideoInfo(
-        width=panel_w + fw,
-        height=fh,
-        fps=video_info.fps or 30,
-        total_frames=total_frames,
+    sink = (
+        ThreadedVideoWriter(
+            str(video_output_path),
+            fps=float(video_info.fps or 30),
+            size=(out_panel_w + out_rw, out_h),
+        )
+        if write_video
+        else None
     )
-    sink = sv.VideoSink(str(video_output_path), video_info=out_video_info) if write_video else None
-    if sink is not None:
-        sink.__enter__()
 
     stabilizer = OpticalFlowEMAStabilizer(fw=fw, fh=fh, max_ema_alpha=max_ema_alpha)
 
@@ -381,9 +420,9 @@ def run_homography_inference(cfg: dict[str, Any]) -> dict[str, Any]:
                         pitch_to_frame=pitch_to_frame,
                         detected_frame_pts=show_pts,
                         detected_labels=show_labels,
-                        vertex_detected=vertex_detected,
-                        vertex_projected=vertex_projected,
                     )
+                    if out_h != fh:
+                        right_panel = cv2.resize(right_panel, (out_rw, out_h), interpolation=cv2.INTER_LINEAR)
                     combined = np.hstack([left_panel, right_panel])
                     sink.write_frame(combined)
 
@@ -398,7 +437,7 @@ def run_homography_inference(cfg: dict[str, Any]) -> dict[str, Any]:
                     )
     finally:
         if sink is not None:
-            sink.__exit__(None, None, None)
+            sink.close()
 
     elapsed = time.perf_counter() - start_time
     fps = processed_frames / elapsed if elapsed > 0 else 0.0

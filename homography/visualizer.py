@@ -5,11 +5,36 @@ import cv2
 import numpy as np
 import supervision as sv
 
-from homography.geometry import ViewTransformer, pitch_polylines, pitch_spots, project_h
+from homography.geometry import ViewTransformer, pitch_polylines, pitch_spots, project_h, sample_arc, sample_segment
 from homography.pitch_config import CONFIG, SoccerPitchConfiguration
 
 LINE_COLOR = (255, 191, 0)      # BGR (#00BFFF)
 OBSERVED_COLOR = (0, 215, 255)  # BGR contorno zona observada
+
+
+def _build_fast_polylines(c: SoccerPitchConfiguration) -> List[np.ndarray]:
+    """Muestreo ligero cacheado para proyección rápida por frame."""
+    v = c.vertices
+    lines = [sample_segment(v[a - 1], v[b - 1], n=16) for a, b in c.edges]
+    r = c.centre_circle_radius
+    lines.append(sample_arc(c.length / 2.0, c.width / 2.0, r, 0.0, 2.0 * np.pi, 96))
+    d = c.penalty_box_length - c.penalty_spot_distance
+    if 0 < d < r:
+        a = float(np.arccos(d / r))
+        lines.append(sample_arc(c.penalty_spot_distance, c.width / 2.0, r, -a, a, 48))
+        lines.append(sample_arc(c.length - c.penalty_spot_distance, c.width / 2.0, r, np.pi - a, np.pi + a, 48))
+    cr = c.corner_arc_radius
+    lines += [
+        sample_arc(0.0, 0.0, cr, 0.0, np.pi / 2.0, 12),
+        sample_arc(c.length, 0.0, cr, np.pi / 2.0, np.pi, 12),
+        sample_arc(c.length, c.width, cr, np.pi, 1.5 * np.pi, 12),
+        sample_arc(0.0, c.width, cr, 1.5 * np.pi, 2.0 * np.pi, 12),
+    ]
+    return lines
+
+
+_FAST_POLYLINES = _build_fast_polylines(CONFIG)
+_PITCH_SPOTS = pitch_spots(CONFIG)
 
 
 def pitch_to_canvas_matrix(scale: float, padding: int) -> np.ndarray:
@@ -99,11 +124,27 @@ class PitchPanelRenderer:
         self.padding = padding
         self.scale = scale
         self.s = pitch_to_canvas_matrix(scale, padding)
-        self.polylines = pitch_polylines(CONFIG)
+        self.polylines = _FAST_POLYLINES
         self.base_pitch = draw_pitch(CONFIG, padding=padding, scale=scale)
         self.ph, self.pw = self.base_pitch.shape[:2]
-        gx, gy = np.meshgrid(np.arange(self.pw), np.arange(self.ph))
-        self.grid = np.stack([gx.ravel(), gy.ravel()], axis=1).astype(np.float64)
+
+        # Pre-cachear máscara de líneas blancas estáticas para no recalcular polilíneas por frame
+        lines_u8 = np.zeros((self.ph, self.pw), dtype=np.uint8)
+        for line in self.polylines:
+            xy, valid = project_h(line, self.s)
+            idx = np.flatnonzero(valid)
+            if idx.size >= 2:
+                for seg in np.split(idx, np.where(np.diff(idx) > 1)[0] + 1):
+                    if len(seg) >= 2:
+                        cv2.polylines(lines_u8, [np.round(xy[seg]).astype(np.int32)], False, 255, 2, cv2.LINE_AA)
+        self._lines_mask_u8 = lines_u8
+        self._white_canvas = np.full((self.ph, self.pw, 3), 255, dtype=np.uint8)
+
+        # Máscara ligera (160x90) para hallar el área observada vía warpPerspective en C++
+        self._src_w, self._src_h = 160, 90
+        self._frame_white_mask = np.full((self._src_h, self._src_w), 255, dtype=np.uint8)
+        self._cached_src_shape: Optional[Tuple[int, int]] = None
+        self._scale_small_to_frame: Optional[np.ndarray] = None
 
     def render(
         self,
@@ -114,19 +155,30 @@ class PitchPanelRenderer:
         pitch = self.base_pitch.copy()
         if frame is not None and frame_to_pitch is not None:
             fh, fw = frame.shape[:2]
+            if self._cached_src_shape != (fh, fw):
+                self._cached_src_shape = (fh, fw)
+                self._scale_small_to_frame = np.diag(
+                    [fw / float(self._src_w), fh / float(self._src_h), 1.0]
+                ).astype(np.float64)
+
             m = self.s @ frame_to_pitch.m
-            try:
-                m_inv = np.linalg.inv(m)
-            except np.linalg.LinAlgError:
-                m_inv = None
-            if m_inv is not None:
-                warped = cv2.warpPerspective(frame, m, (self.pw, self.ph))
-                src, valid = project_h(self.grid, m_inv)
-                valid &= (src[:, 0] >= 0) & (src[:, 0] < fw) & (src[:, 1] >= 0) & (src[:, 1] < fh)
-                mask = valid.reshape(self.ph, self.pw)
-                pitch[mask] = cv2.addWeighted(warped, 0.75, pitch, 0.25, 0)[mask]
-                draw_projected_polylines(pitch, self.polylines, self.s, (255, 255, 255), 2)
-                contours, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            mask_u8 = cv2.warpPerspective(
+                self._frame_white_mask,
+                m @ self._scale_small_to_frame,
+                (self.pw, self.ph),
+                flags=cv2.INTER_NEAREST,
+            )
+            if cv2.countNonZero(mask_u8) > 0:
+                warped = cv2.warpPerspective(frame, m, (self.pw, self.ph), flags=cv2.INTER_LINEAR)
+                x, y, rw, rh = cv2.boundingRect(mask_u8)
+                roi_mask_u8 = mask_u8[y:y + rh, x:x + rw]
+                roi_pitch = pitch[y:y + rh, x:x + rw]
+                blended = cv2.addWeighted(warped[y:y + rh, x:x + rw], 0.75, roi_pitch, 0.25, 0)
+                cv2.copyTo(blended, roi_mask_u8, roi_pitch)
+                cv2.copyTo(self._white_canvas[y:y + rh, x:x + rw], self._lines_mask_u8[y:y + rh, x:x + rw], roi_pitch)
+                contours, _ = cv2.findContours(
+                    roi_mask_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE, offset=(x, y)
+                )
                 cv2.drawContours(pitch, contours, -1, OBSERVED_COLOR, 3, cv2.LINE_AA)
 
         draw_points_on_pitch(
@@ -139,7 +191,9 @@ class PitchPanelRenderer:
                 sv.Color.from_hex("#FF1493"), sv.Color.BLACK,
                 8, 2, pitch, self.padding, self.scale,
             )
-        return cv2.resize(pitch, self.panel_size, interpolation=cv2.INTER_AREA)
+        if (self.pw, self.ph) == self.panel_size:
+            return pitch
+        return cv2.resize(pitch, self.panel_size, interpolation=cv2.INTER_LINEAR)
 
 
 def draw_labels(image: np.ndarray, xy: np.ndarray, labels: List[str]) -> np.ndarray:
@@ -157,23 +211,27 @@ def annotate_video_frame(
     pitch_to_frame: Optional[ViewTransformer],
     detected_frame_pts: Optional[np.ndarray],
     detected_labels: List[str],
-    vertex_detected: sv.VertexAnnotator,
-    vertex_projected: sv.VertexAnnotator,
+    vertex_detected: Optional[sv.VertexAnnotator] = None,
+    vertex_projected: Optional[sv.VertexAnnotator] = None,
 ) -> np.ndarray:
     """Anota el panel derecho con wireframe, puntos proyectados, detectados y HUD."""
     annotated = frame.copy()
     fh, fw = annotated.shape[:2]
 
     if pitch_to_frame is not None:
-        draw_projected_polylines(annotated, pitch_polylines(CONFIG), pitch_to_frame.m, LINE_COLOR, 2)
-        draw_projected_spots(annotated, pitch_to_frame.m, LINE_COLOR, 5)
+        draw_projected_polylines(annotated, _FAST_POLYLINES, pitch_to_frame.m, LINE_COLOR, 2)
+        spots_xy, spots_ok = project_h(_PITCH_SPOTS, pitch_to_frame.m)
+        for (sx, sy), ok in zip(spots_xy, spots_ok):
+            if ok and 0 <= sx < fw and 0 <= sy < fh:
+                cv2.circle(annotated, (int(round(sx)), int(round(sy))), 5, LINE_COLOR, -1, cv2.LINE_AA)
         all_xy, valid = project_h(all_vertices, pitch_to_frame.m)
         valid &= (all_xy[:, 0] >= 0) & (all_xy[:, 0] < fw) & (all_xy[:, 1] >= 0) & (all_xy[:, 1] < fh)
-        if valid.any():
-            annotated = vertex_projected.annotate(annotated, sv.KeyPoints(xy=all_xy[valid][np.newaxis].astype(np.float32)))
+        for px, py in np.round(all_xy[valid]).astype(int):
+            cv2.circle(annotated, (int(px), int(py)), 5, (255, 191, 0), -1, cv2.LINE_AA)
 
     if detected_frame_pts is not None and len(detected_frame_pts) > 0:
-        annotated = vertex_detected.annotate(annotated, sv.KeyPoints(xy=detected_frame_pts[np.newaxis]))
+        for px, py in np.round(detected_frame_pts).astype(int):
+            cv2.circle(annotated, (int(px), int(py)), 8, (147, 20, 255), -1, cv2.LINE_AA)
         annotated = draw_labels(annotated, detected_frame_pts, detected_labels)
 
     proc_str = str(last_yolo_frame) if last_yolo_frame is not None else "-"

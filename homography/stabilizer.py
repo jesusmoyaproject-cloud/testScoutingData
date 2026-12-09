@@ -18,7 +18,7 @@ from homography.pitch_config import CONFIG
 class OpticalFlowEMAStabilizer:
     """Seguimiento inter-frame por flujo óptico (Lucas-Kanade) + EMA sobre 4 anclas del viewport."""
 
-    def __init__(self, fw: int, fh: int, max_ema_alpha: float = 0.45) -> None:
+    def __init__(self, fw: int, fh: int, max_ema_alpha: float = 0.45, lk_max_width: int = 640) -> None:
         self.fw = fw
         self.fh = fh
         self.max_ema_alpha = max_ema_alpha
@@ -33,44 +33,59 @@ class OpticalFlowEMAStabilizer:
             [0.75 * fw, 0.85 * fh],
             [0.25 * fw, 0.85 * fh],
         ], dtype=np.float32)
+        self.lk_w = min(fw, lk_max_width) if fw > lk_max_width else fw
+        self.lk_sx = self.lk_w / float(max(fw, 1))
+        self.lk_h = max(32, int(round(fh * self.lk_sx)))
+        self.lk_sy = self.lk_h / float(max(fh, 1))
+        self._s_full_to_lk = np.diag([self.lk_sx, self.lk_sy, 1.0]).astype(np.float64)
+        self._s_lk_to_full = np.diag([1.0 / self.lk_sx, 1.0 / self.lk_sy, 1.0]).astype(np.float64)
 
     def track_step(self, gray: np.ndarray) -> Optional[np.ndarray]:
-        """Propaga H_ema un frame usando flujo óptico sobre la máscara de cancha."""
+        """Propaga H_ema un frame usando flujo óptico sobre la máscara de cancha (escala reducida)."""
+        gray_lk = (
+            cv2.resize(gray, (self.lk_w, self.lk_h), interpolation=cv2.INTER_AREA)
+            if (self.lk_w != self.fw or self.lk_h != self.fh)
+            else gray
+        )
         if self.prev_gray is None or self.h_ema is None:
-            self.prev_gray = gray
+            self.prev_gray = gray_lk
             return self.h_ema
 
-        mask = np.zeros((self.fh, self.fw), dtype=np.uint8)
+        mask = np.zeros((self.lk_h, self.lk_w), dtype=np.uint8)
         corners = np.array([
             [0.0, 0.0],
             [float(CONFIG.length), 0.0],
             [float(CONFIG.length), float(CONFIG.width)],
             [0.0, float(CONFIG.width)],
         ], dtype=np.float64)
-        c_xy, c_ok = project_h(corners, self.h_ema)
+        h_lk = self._s_full_to_lk @ self.h_ema
+        c_xy, c_ok = project_h(corners, h_lk)
         if np.all(c_ok):
             cv2.fillConvexPoly(mask, np.round(c_xy).astype(np.int32), 255)
         else:
-            mask[:, int(0.15 * self.fh):] = 255
+            mask[:, int(0.15 * self.lk_h):] = 255
 
         self.last_lk_inliers = 0
+        min_dist = max(8, int(round(25 * self.lk_sx)))
         p0 = cv2.goodFeaturesToTrack(
-            self.prev_gray, maxCorners=120, qualityLevel=0.01, minDistance=25, mask=mask
+            self.prev_gray, maxCorners=100, qualityLevel=0.01, minDistance=min_dist, mask=mask
         )
         if p0 is not None and len(p0) >= 8:
             p1, st1, _ = cv2.calcOpticalFlowPyrLK(
-                self.prev_gray, gray, p0, None, winSize=(21, 21), maxLevel=3
+                self.prev_gray, gray_lk, p0, None, winSize=(15, 15), maxLevel=3
             )
             p0_back, st2, _ = cv2.calcOpticalFlowPyrLK(
-                gray, self.prev_gray, p1, None, winSize=(21, 21), maxLevel=3
+                gray_lk, self.prev_gray, p1, None, winSize=(15, 15), maxLevel=3
             )
             fb_err = np.linalg.norm((p0 - p0_back).reshape(-1, 2), axis=1)
-            ok = (st1.ravel() == 1) & (st2.ravel() == 1) & (fb_err < 1.5)
+            fb_thresh = max(0.8, 1.5 * self.lk_sx)
+            ok = (st1.ravel() == 1) & (st2.ravel() == 1) & (fb_err < fb_thresh)
             if ok.sum() >= 6:
-                delta_h, inl = cv2.findHomography(
-                    p0[ok].reshape(-1, 2), p1[ok].reshape(-1, 2), cv2.RANSAC, 2.5
+                delta_h_lk, inl = cv2.findHomography(
+                    p0[ok].reshape(-1, 2), p1[ok].reshape(-1, 2), cv2.RANSAC, max(1.5, 2.5 * self.lk_sx)
                 )
-                if delta_h is not None and inl is not None and inl.sum() >= 6:
+                if delta_h_lk is not None and inl is not None and inl.sum() >= 6:
+                    delta_h = self._s_lk_to_full @ delta_h_lk @ self._s_full_to_lk
                     disp = np.linalg.norm(
                         cv2.perspectiveTransform(self.src_anchors.reshape(-1, 1, 2), delta_h).reshape(-1, 2)
                         - self.src_anchors,
@@ -81,7 +96,7 @@ class OpticalFlowEMAStabilizer:
                         self.h_ema /= self.h_ema[2, 2]
                         self.last_lk_inliers = int(inl.sum())
 
-        self.prev_gray = gray
+        self.prev_gray = gray_lk
         self.frames_since_yolo += 1
         return self.h_ema
 

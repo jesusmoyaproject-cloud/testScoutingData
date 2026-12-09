@@ -35,6 +35,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--kpt-conf", type=float, default=None, help="Umbral específico de keypoint (default: --conf)")
     parser.add_argument("--device", default=None, help="Dispositivo (ej. 0, cpu)")
     parser.add_argument("--no-video", action="store_true", help="Desactiva la escritura del video lado a lado")
+    parser.add_argument("--video-height", type=int, default=None, help="Altura máxima del video de salida (default: 720, -1 = nativo)")
     parser.add_argument("--log-interval", type=int, default=None, help="Intervalo de logs en frames")
     return parser.parse_args()
 
@@ -92,6 +93,8 @@ def _build_standalone_config(args: argparse.Namespace) -> dict[str, Any]:
         homo["kpt_conf"] = args.kpt_conf
     if args.no_video:
         homo["write_video"] = False
+    if args.video_height is not None:
+        homo["max_video_height"] = args.video_height
     if args.format != "auto":
         cfg["model_format"] = args.format
     elif args.model:
