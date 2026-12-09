@@ -14,7 +14,7 @@ from ultralytics import YOLO
 
 from common.video_reader import ThreadedOpenCVReader
 from homography.geometry import ViewTransformer, project_h, solve_homography_two_pass
-from homography.pitch_config import CONFIG, MODEL_KEYPOINT_LABELS, MODEL_VERTICES
+from homography.pitch_config import CONFIG, KEYPOINT_DICT, MODEL_KEYPOINT_LABELS, MODEL_VERTICES
 from homography.stabilizer import OpticalFlowEMAStabilizer
 from homography.visualizer import PitchPanelRenderer, annotate_video_frame
 
@@ -229,8 +229,8 @@ def run_homography_inference(cfg: dict[str, Any]) -> dict[str, Any]:
     valid_homographies = 0
     ema_resets = 0
     last_yolo_frame: Optional[int] = None
-    last_detected_pts: Optional[np.ndarray] = None
-    last_detected_labels: List[str] = []
+    last_accepted_labels: List[str] = []
+    last_accepted_pts_pitch: Optional[np.ndarray] = None
     all_dist_raw_m: List[float] = []
     all_dist_ema_m: List[float] = []
     start_time = time.perf_counter()
@@ -283,8 +283,6 @@ def run_homography_inference(cfg: dict[str, Any]) -> dict[str, Any]:
                         pitch_pts = MODEL_VERTICES[det_idx]
                         confs = conf_all[det_idx]
                         labels = [MODEL_KEYPOINT_LABELS[i] for i in det_idx]
-                        last_detected_pts = frame_pts
-                        last_detected_labels = labels
 
                         h_meas, used_mask, n_prim, reasons = solve_homography_two_pass(
                             labels=labels,
@@ -308,6 +306,13 @@ def run_homography_inference(cfg: dict[str, Any]) -> dict[str, Any]:
                             valid_homographies += 1
                             if is_reset:
                                 ema_resets += 1
+
+                            last_accepted_labels = [l for l, u in zip(labels, used_mask) if u]
+                            last_accepted_pts_pitch = (
+                                np.array([KEYPOINT_DICT[l] for l in last_accepted_labels], dtype=np.float32)
+                                if last_accepted_labels
+                                else None
+                            )
 
                             pitch_to_frame = ViewTransformer.from_matrix(h_ema)
                             frame_to_pitch = pitch_to_frame.inverse()
@@ -364,6 +369,8 @@ def run_homography_inference(cfg: dict[str, Any]) -> dict[str, Any]:
                             stabilizer.consecutive_yolo_misses += 1
                             if stabilizer.consecutive_yolo_misses > max_consecutive_misses:
                                 stabilizer.h_ema = None
+                                last_accepted_labels = []
+                                last_accepted_pts_pitch = None
 
                             # Registrar keypoints rechazados en el CSV de diagnóstico si hay EMA previo
                             if stabilizer.h_ema is not None:
@@ -388,11 +395,11 @@ def run_homography_inference(cfg: dict[str, Any]) -> dict[str, Any]:
                                         0, 0,
                                     ])
                     else:
-                        last_detected_pts = None
-                        last_detected_labels = []
                         stabilizer.consecutive_yolo_misses += 1
                         if stabilizer.consecutive_yolo_misses > max_consecutive_misses:
                             stabilizer.h_ema = None
+                            last_accepted_labels = []
+                            last_accepted_pts_pitch = None
 
                 # Usar EMA propagado por Optical Flow en cualquier frame (YOLO o intermedio)
                 if pitch_to_frame is None and stabilizer.h_ema is not None:
@@ -404,13 +411,24 @@ def run_homography_inference(cfg: dict[str, Any]) -> dict[str, Any]:
                         frame_to_pitch = None
 
                 if sink is not None and panel_renderer is not None:
-                    show_pts = last_detected_pts if frame_idx == last_yolo_frame else None
-                    show_labels = last_detected_labels if frame_idx == last_yolo_frame else []
+                    vis_pts: Optional[np.ndarray] = None
+                    vis_labels: List[str] = []
+                    if pitch_to_frame is not None and last_accepted_pts_pitch is not None and len(last_accepted_pts_pitch) > 0:
+                        proj_vis = pitch_to_frame.transform_points(last_accepted_pts_pitch)
+                        in_b = (
+                            (proj_vis[:, 0] >= 0)
+                            & (proj_vis[:, 0] < fw)
+                            & (proj_vis[:, 1] >= 0)
+                            & (proj_vis[:, 1] < fh)
+                        )
+                        if in_b.any():
+                            vis_pts = proj_vis[in_b]
+                            vis_labels = [l for l, ok in zip(last_accepted_labels, in_b) if ok]
 
                     left_panel = panel_renderer.render(
                         frame=frame,
                         frame_to_pitch=frame_to_pitch,
-                        detected_frame_pts=show_pts,
+                        detected_frame_pts=vis_pts,
                     )
                     right_panel = annotate_video_frame(
                         frame=frame,
@@ -418,8 +436,8 @@ def run_homography_inference(cfg: dict[str, Any]) -> dict[str, Any]:
                         last_yolo_frame=last_yolo_frame,
                         all_vertices=all_vertices,
                         pitch_to_frame=pitch_to_frame,
-                        detected_frame_pts=show_pts,
-                        detected_labels=show_labels,
+                        detected_frame_pts=vis_pts,
+                        detected_labels=vis_labels,
                     )
                     if out_h != fh:
                         right_panel = cv2.resize(right_panel, (out_rw, out_h), interpolation=cv2.INTER_LINEAR)
