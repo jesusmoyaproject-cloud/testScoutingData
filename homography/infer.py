@@ -55,6 +55,55 @@ def resolve_execution_device(device: Any, model_format: str) -> Any:
     return device
 
 
+def _to_numpy(arr: Any) -> Optional[np.ndarray]:
+    if arr is None:
+        return None
+    if hasattr(arr, "detach"):
+        arr = arr.detach()
+    if hasattr(arr, "cpu"):
+        arr = arr.cpu()
+    if hasattr(arr, "numpy"):
+        arr = arr.numpy()
+    return np.asarray(arr)
+
+
+def _extract_first_keypoints(result: Any, max_kpts: int) -> Tuple[np.ndarray, np.ndarray]:
+    """Extrae (xy, conf) del primer objeto detectado, compatible con cualquier versión de supervision/ultralytics."""
+    raw_kpts = getattr(result, "keypoints", None)
+    if raw_kpts is not None:
+        xy_np = _to_numpy(getattr(raw_kpts, "xy", None))
+        if xy_np is None or xy_np.ndim < 3 or xy_np.shape[0] == 0 or xy_np.shape[1] == 0:
+            return np.empty((0, 2), dtype=np.float32), np.empty((0,), dtype=np.float32)
+        n_kpts = min(int(xy_np.shape[1]), max_kpts)
+        xy_all = xy_np[0, :n_kpts, :2].astype(np.float32)
+
+        conf_np = _to_numpy(getattr(raw_kpts, "conf", None))
+        if conf_np is not None and conf_np.ndim >= 2 and conf_np.shape[0] > 0:
+            conf_all = conf_np[0, :n_kpts].astype(np.float32)
+        else:
+            conf_all = np.ones(n_kpts, dtype=np.float32)
+        return xy_all, conf_all
+
+    kp = sv.KeyPoints.from_ultralytics(result)
+    if len(kp.xy) == 0:
+        return np.empty((0, 2), dtype=np.float32), np.empty((0,), dtype=np.float32)
+
+    xy_all = np.asarray(kp.xy[0], dtype=np.float32)
+    n_kpts = min(len(xy_all), max_kpts)
+    xy_all = xy_all[:n_kpts]
+    kp_conf = getattr(kp, "confidence", None)
+    if kp_conf is None:
+        kp_conf = getattr(kp, "conf", None)
+    if kp_conf is None and hasattr(kp, "data") and isinstance(kp.data, dict):
+        kp_conf = kp.data.get("confidence")
+
+    if kp_conf is not None and len(kp_conf) > 0:
+        conf_all = np.asarray(kp_conf[0][:n_kpts], dtype=np.float32)
+    else:
+        conf_all = np.ones(n_kpts, dtype=np.float32)
+    return xy_all, conf_all
+
+
 def _safe_median_p95_max(values: List[float]) -> Tuple[Optional[float], Optional[float], Optional[float]]:
     if not values:
         return None, None, None
@@ -186,22 +235,8 @@ def run_homography_inference(cfg: dict[str, Any]) -> dict[str, Any]:
                         device=device,
                         verbose=False,
                     )[0]
-                    kp = sv.KeyPoints.from_ultralytics(result)
-
-                    if len(kp.xy) > 0:
-                        xy_all = np.asarray(kp.xy[0], dtype=np.float32)
-                        n_model_kpts = min(len(xy_all), len(MODEL_VERTICES))
-                        xy_all = xy_all[:n_model_kpts]
-                        if kp.confidence is not None and len(kp.confidence) > 0:
-                            conf_all = np.asarray(kp.confidence[0][:n_model_kpts], dtype=np.float32)
-                        else:
-                            conf_all = np.ones(n_model_kpts, dtype=np.float32)
-
-                        mask = conf_all > kpt_conf_thresh
-                    else:
-                        xy_all = np.empty((0, 2), dtype=np.float32)
-                        conf_all = np.empty((0,), dtype=np.float32)
-                        mask = np.zeros((0,), dtype=bool)
+                    xy_all, conf_all = _extract_first_keypoints(result, len(MODEL_VERTICES))
+                    mask = conf_all > kpt_conf_thresh if len(xy_all) > 0 else np.zeros((0,), dtype=bool)
 
                     if mask.any():
                         det_idx = np.flatnonzero(mask)
