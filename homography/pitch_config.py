@@ -1,16 +1,13 @@
-"""Diccionario de datos y configuración geométrica de la cancha de fútbol.
-
-Basado en `SoccerPitchConfiguration` de Roboflow (`roboflow/sports` / `football-ai.ipynb`),
-adaptado al modelo de 30 keypoints (`scoutingDataKeyPointV2.v2`) y con soporte opcional
-para modelos de 32 keypoints.
-"""
+"""Configuración geométrica de cancha FIFA (105x68m), diccionario de keypoints y arco D."""
 
 from dataclasses import dataclass, field
+from typing import Dict, List, Tuple
+import numpy as np
 
 
 @dataclass(frozen=True)
 class PitchKeypointSpec:
-    """Especificación de un keypoint de la cancha."""
+    """Especificación de un keypoint de la cancha (compatibilidad con pipeline combinado)."""
 
     model_idx: int
     roboflow_id: int
@@ -30,20 +27,20 @@ class PitchKeypointSpec:
 
 @dataclass
 class SoccerPitchConfiguration:
-    """Dimensiones estándar de cancha en centímetros (Roboflow football-ai.ipynb)."""
+    """Medidas FIFA en cm (105 x 68 m), estructura de Roboflow/sports."""
 
-    width: int = 7000                 # 70.0 m
-    length: int = 12000               # 120.0 m
-    penalty_box_width: int = 4100     # 41.0 m
-    penalty_box_length: int = 2015    # 20.15 m
-    goal_box_width: int = 1832        # 18.32 m
-    goal_box_length: int = 550        # 5.50 m
-    centre_circle_radius: int = 915   # 9.15 m
-    penalty_spot_distance: int = 1100 # 11.00 m
+    width: int = 6800
+    length: int = 10500
+    penalty_box_width: int = 4032
+    penalty_box_length: int = 1650
+    goal_box_width: int = 1832
+    goal_box_length: int = 550
+    centre_circle_radius: int = 915
+    penalty_spot_distance: int = 1100
+    corner_arc_radius: int = 100
 
     @property
-    def vertices(self) -> list[tuple[float, float]]:
-        """Los 32 vértices originales de SoccerPitchConfiguration (en cm)."""
+    def vertices(self) -> List[Tuple[float, float]]:
         return [
             (0.0, 0.0),  # 1
             (0.0, (self.width - self.penalty_box_width) / 2.0),  # 2
@@ -53,7 +50,7 @@ class SoccerPitchConfiguration:
             (0.0, float(self.width)),  # 6
             (float(self.goal_box_length), (self.width - self.goal_box_width) / 2.0),  # 7
             (float(self.goal_box_length), (self.width + self.goal_box_width) / 2.0),  # 8
-            (float(self.penalty_spot_distance), self.width / 2.0),  # 9 (penalty spot izq)
+            (float(self.penalty_spot_distance), self.width / 2.0),  # 9 (penal izq.)
             (float(self.penalty_box_length), (self.width - self.penalty_box_width) / 2.0),  # 10
             (float(self.penalty_box_length), (self.width - self.goal_box_width) / 2.0),  # 11
             (float(self.penalty_box_length), (self.width + self.goal_box_width) / 2.0),  # 12
@@ -66,7 +63,7 @@ class SoccerPitchConfiguration:
             (self.length - self.penalty_box_length, (self.width - self.goal_box_width) / 2.0),  # 19
             (self.length - self.penalty_box_length, (self.width + self.goal_box_width) / 2.0),  # 20
             (self.length - self.penalty_box_length, (self.width + self.penalty_box_width) / 2.0),  # 21
-            (float(self.length - self.penalty_spot_distance), self.width / 2.0),  # 22 (penalty spot der)
+            (float(self.length - self.penalty_spot_distance), self.width / 2.0),  # 22 (penal der.)
             (float(self.length - self.goal_box_length), (self.width - self.goal_box_width) / 2.0),  # 23
             (float(self.length - self.goal_box_length), (self.width + self.goal_box_width) / 2.0),  # 24
             (float(self.length), 0.0),  # 25
@@ -79,24 +76,66 @@ class SoccerPitchConfiguration:
             (self.length / 2.0 + self.centre_circle_radius, self.width / 2.0),  # 32
         ]
 
-    edges_1based: list[tuple[int, int]] = field(
-        default_factory=lambda: [
-            (1, 2), (2, 3), (3, 4), (4, 5), (5, 6),
-            (7, 8), (10, 11), (11, 12), (12, 13),
-            (14, 15), (15, 16), (16, 17),
-            (18, 19), (19, 20), (20, 21), (23, 24),
-            (25, 26), (26, 27), (27, 28), (28, 29), (29, 30),
-            (1, 14), (2, 10), (3, 7), (4, 8), (5, 13), (6, 17),
-            (14, 25), (18, 26), (23, 27), (24, 28), (21, 29), (17, 30),
-        ]
-    )
+    edges: List[Tuple[int, int]] = field(default_factory=lambda: [
+        (1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (7, 8),
+        (10, 11), (11, 12), (12, 13), (14, 15), (15, 16),
+        (16, 17), (18, 19), (19, 20), (20, 21), (23, 24),
+        (25, 26), (26, 27), (27, 28), (28, 29), (29, 30),
+        (1, 14), (2, 10), (3, 7), (4, 8), (5, 13), (6, 17),
+        (14, 25), (18, 26), (23, 27), (24, 28), (21, 29), (17, 30),
+    ])
+
+    @property
+    def edges_1based(self) -> List[Tuple[int, int]]:
+        return self.edges
+
+    labels: List[str] = field(default_factory=lambda: [
+        "01", "02", "03", "04", "05", "06", "07", "08", "09", "10",
+        "11", "12", "13", "15", "16", "17", "18", "20", "21", "22",
+        "23", "24", "25", "26", "27", "28", "29", "30", "31", "32",
+        "14", "19",
+    ])
 
 
-_PINK_BGR = (147, 20, 255)    # Mitad izquierda (#FF1493)
-_BLUE_BGR = (255, 191, 0)     # Línea central / círculo (#00BFFF)
-_ORANGE_BGR = (71, 99, 255)   # Mitad derecha (#FF6347)
+CONFIG = SoccerPitchConfiguration()
 
-# Nombres descriptivos para los 32 vértices de Roboflow (1-based)
+
+def build_keypoint_dict(config: SoccerPitchConfiguration | None = None) -> Dict[str, Tuple[float, float]]:
+    """Diccionario etiqueta -> (x_cm, y_cm) con 11, 12, 21 y 22 mapeados al arco D."""
+    cfg = config or CONFIG
+    kpt_dict: Dict[str, Tuple[float, float]] = dict(zip(cfg.labels, cfg.vertices))
+    d_arc_dy = float(np.sqrt(
+        max(0.0, cfg.centre_circle_radius ** 2 - (cfg.penalty_box_length - cfg.penalty_spot_distance) ** 2)
+    ))
+    kpt_dict["11"] = (float(cfg.penalty_box_length), cfg.width / 2.0 - d_arc_dy)
+    kpt_dict["12"] = (float(cfg.penalty_box_length), cfg.width / 2.0 + d_arc_dy)
+    kpt_dict["21"] = (float(cfg.length - cfg.penalty_box_length), cfg.width / 2.0 - d_arc_dy)
+    kpt_dict["22"] = (float(cfg.length - cfg.penalty_box_length), cfg.width / 2.0 + d_arc_dy)
+    return kpt_dict
+
+
+KEYPOINT_DICT: Dict[str, Tuple[float, float]] = build_keypoint_dict(CONFIG)
+
+MODEL_KEYPOINT_LABELS: List[str] = [
+    "01", "02", "03", "04", "05", "06", "07", "08", "10",
+    "11", "12", "13", "15", "16", "17", "18", "20", "21", "22",
+    "23", "25", "26", "27", "28", "29", "30", "31", "32",
+    "14", "19",
+]
+MODEL_VERTICES = np.array([KEYPOINT_DICT[l] for l in MODEL_KEYPOINT_LABELS], dtype=np.float32)
+
+VERTICAL_CHAINS: List[List[str]] = [
+    ["01", "02", "03", "04", "05", "06"],
+    ["10", "11", "12", "13"],
+    ["15", "16", "17", "18"],
+    ["20", "21", "22", "23"],
+    ["27", "28", "29", "30", "31", "32"],
+]
+
+_PINK_BGR = (147, 20, 255)
+_BLUE_BGR = (255, 191, 0)
+_ORANGE_BGR = (71, 99, 255)
+
 _ROBOFLOW_NAMES: dict[int, tuple[str, tuple[int, int, int]]] = {
     1: ("left_corner_top", _PINK_BGR),
     2: ("left_penalty_box_top_goal_line", _PINK_BGR),
@@ -108,16 +147,16 @@ _ROBOFLOW_NAMES: dict[int, tuple[str, tuple[int, int, int]]] = {
     8: ("left_goal_box_bottom_corner", _PINK_BGR),
     9: ("left_penalty_spot", _PINK_BGR),
     10: ("left_penalty_box_top_corner", _PINK_BGR),
-    11: ("left_penalty_box_top_goal_proj", _PINK_BGR),
-    12: ("left_penalty_box_bottom_goal_proj", _PINK_BGR),
+    11: ("left_penalty_box_top_d_arc", _PINK_BGR),
+    12: ("left_penalty_box_bottom_d_arc", _PINK_BGR),
     13: ("left_penalty_box_bottom_corner", _PINK_BGR),
     14: ("halfway_line_top", _BLUE_BGR),
     15: ("center_circle_top", _BLUE_BGR),
     16: ("center_circle_bottom", _BLUE_BGR),
     17: ("halfway_line_bottom", _BLUE_BGR),
     18: ("right_penalty_box_top_corner", _ORANGE_BGR),
-    19: ("right_penalty_box_top_goal_proj", _ORANGE_BGR),
-    20: ("right_penalty_box_bottom_goal_proj", _ORANGE_BGR),
+    19: ("right_penalty_box_top_d_arc", _ORANGE_BGR),
+    20: ("right_penalty_box_bottom_d_arc", _ORANGE_BGR),
     21: ("right_penalty_box_bottom_corner", _ORANGE_BGR),
     22: ("right_penalty_spot", _ORANGE_BGR),
     23: ("right_goal_box_top_corner", _ORANGE_BGR),
@@ -132,8 +171,6 @@ _ROBOFLOW_NAMES: dict[int, tuple[str, tuple[int, int, int]]] = {
     32: ("center_circle_right", _BLUE_BGR),
 }
 
-# El modelo homography_v3 (scoutingDataKeyPointV2.v2, kpt_shape=[30, 3])
-# usa los 30 vértices de Roboflow excluyendo los puntos penales (#9 y #22).
 _ROBOFLOW_IDS_30: list[int] = [i for i in range(1, 33) if i not in (9, 22)]
 
 
@@ -141,9 +178,9 @@ def build_keypoint_dictionary(
     num_keypoints: int = 30,
     config: SoccerPitchConfiguration | None = None,
 ) -> list[PitchKeypointSpec]:
-    """Construye el diccionario ordenado de keypoints indexado por `model_idx`."""
-    cfg = config or SoccerPitchConfiguration()
-    vertices = cfg.vertices
+    """Construye la lista ordenada de keypoints para compatibilidad con pipeline combinado."""
+    cfg = config or CONFIG
+    kpt_dict = build_keypoint_dict(cfg)
     if num_keypoints == 30:
         rf_ids = _ROBOFLOW_IDS_30
     elif num_keypoints == 32:
@@ -153,7 +190,8 @@ def build_keypoint_dictionary(
 
     specs: list[PitchKeypointSpec] = []
     for model_idx, rf_id in enumerate(rf_ids):
-        x_cm, y_cm = vertices[rf_id - 1]
+        lbl = cfg.labels[rf_id - 1]
+        x_cm, y_cm = kpt_dict[lbl]
         name, color = _ROBOFLOW_NAMES[rf_id]
         specs.append(
             PitchKeypointSpec(
@@ -173,10 +211,10 @@ def build_edges_for_model(
     config: SoccerPitchConfiguration | None = None,
 ) -> list[tuple[int, int]]:
     """Convierte las aristas 1-based de Roboflow a pares de índices `model_idx`."""
-    cfg = config or SoccerPitchConfiguration()
+    cfg = config or CONFIG
     rf_to_model = {spec.roboflow_id: spec.model_idx for spec in specs}
     edges: list[tuple[int, int]] = []
-    for a_rf, b_rf in cfg.edges_1based:
+    for a_rf, b_rf in cfg.edges:
         if a_rf in rf_to_model and b_rf in rf_to_model:
             edges.append((rf_to_model[a_rf], rf_to_model[b_rf]))
     return edges

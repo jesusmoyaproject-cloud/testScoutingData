@@ -1,342 +1,397 @@
-"""Inferencia de homografía con EMA doble pasado (forward+backward), keypoint real, CSV y video."""
+"""Pipeline de inferencia de homografía: Doble Pasada + Flujo Óptico LK + EMA."""
 
 import csv
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, List, Optional, Tuple
+import cv2
 import numpy as np
 import supervision as sv
 import torch
 from ultralytics import YOLO
+
 from common.video_reader import ThreadedOpenCVReader
-from homography.geometry import (
-    compute_distances_m,
-    compute_homography,
-    project_points,
-    reproject_real_to_px,
-)
-from homography.pitch_config import (
-    SoccerPitchConfiguration,
-    build_edges_for_model,
-    build_keypoint_dictionary,
-)
-from homography.stabilizer import HomographyStabilizer
-from homography.visualizer import render_homography_frame
+from homography.geometry import ViewTransformer, project_h, solve_homography_two_pass
+from homography.pitch_config import CONFIG, MODEL_KEYPOINT_LABELS, MODEL_VERTICES
+from homography.stabilizer import OpticalFlowEMAStabilizer
+from homography.visualizer import PitchPanelRenderer, annotate_video_frame
+
+SECONDARY_KPT_IDS = {"16", "17"}
 
 
-def _resolve_device(requested_device: Any) -> Any:
-    """Resuelve el dispositivo de inferencia haciendo fallback a CPU si no hay CUDA."""
-    if requested_device == "cpu":
+def infer_model_format(model_path: str, explicit_format: Optional[str] = None) -> str:
+    """Determina el formato de ejecución ('pt', 'engine' u 'openvino')."""
+    if explicit_format and explicit_format.lower() != "auto":
+        return explicit_format.lower()
+    p = Path(model_path)
+    suffix = p.suffix.lower()
+    if suffix == ".engine":
+        return "engine"
+    if suffix == ".pt":
+        return "pt"
+    if p.is_dir() or "openvino" in p.name.lower():
+        return "openvino"
+    return "pt"
+
+
+def resolve_execution_device(device: Any, model_format: str) -> Any:
+    """Valida y resuelve el dispositivo según el formato (.pt / .engine / openvino)."""
+    cuda_ok = torch.cuda.is_available()
+    wants_cuda = isinstance(device, int) or (
+        isinstance(device, str) and (device.isdigit() or "cuda" in device.lower() or "gpu" in device.lower())
+    )
+    if model_format == "engine":
+        if not cuda_ok:
+            raise RuntimeError(
+                "El modelo TensorRT (.engine) requiere GPU CUDA disponible, pero torch.cuda.is_available() es False."
+            )
+        if isinstance(device, str) and device.lower() == "cpu":
+            return 0
+        return device
+
+    if model_format == "pt" and wants_cuda and not cuda_ok:
+        print("[HOMOGRAPHY][WARN] CUDA no disponible; ejecutando modelo .pt en CPU.")
         return "cpu"
-    if isinstance(requested_device, int) or str(requested_device).startswith("cuda") or str(requested_device).isdigit():
-        if not torch.cuda.is_available():
-            print(f"[HOMOGRAPHY] CUDA no disponible; usando 'cpu' en lugar de '{requested_device}'.", flush=True)
-            return "cpu"
-    return requested_device
+    return device
+
+
+def _safe_median_p95_max(values: List[float]) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+    if not values:
+        return None, None, None
+    arr = np.asarray(values, dtype=np.float64)
+    return float(np.median(arr)), float(np.percentile(arr, 95)), float(np.max(arr))
 
 
 def run_homography_inference(cfg: dict[str, Any]) -> dict[str, Any]:
-    """Ejecuta inferencia (pasada 1), EMA doble pasado (pasada 2), CSV y video anotado."""
-    video_path = cfg["video"]
-    model_path = cfg["model"]
-    device = _resolve_device(cfg.get("device", 0))
+    """Ejecuta homografía estabilizada (LK + EMA + Doble Pasada) y genera video + 2 CSVs."""
+    video_path = str(cfg["video"])
+    model_path = str(cfg["model"])
+    model_format = infer_model_format(model_path, cfg.get("model_format"))
+    device = resolve_execution_device(cfg.get("device", 0), model_format)
+
     out_dir = Path(cfg["task_output_dir"])
     out_dir.mkdir(parents=True, exist_ok=True)
+    videos_dir = Path(cfg.get("videos_output_dir", out_dir))
+    videos_dir.mkdir(parents=True, exist_ok=True)
 
     inf_cfg = cfg.get("inference", {})
     homo_cfg = cfg.get("homography", {})
 
     imgsz = int(inf_cfg.get("imgsz", 1280))
-    conf_thresh = float(homo_cfg.get("conf", inf_cfg.get("conf", 0.25)))
-    kpt_conf_thresh = float(homo_cfg.get("kpt_conf", 0.35))
-    ransac_thresh_m = float(homo_cfg.get("ransac_thresh_m", 2.0))
-    stabilize = bool(homo_cfg.get("stabilize", True))
-    max_jump_px = float(homo_cfg.get("max_jump_px", 35.0))
-    max_geom_err_m = float(homo_cfg.get("max_geom_err_m", 2.5))
-    max_hold_frames = int(homo_cfg.get("max_hold_frames", 2))
-    kpt_ema_alpha = float(homo_cfg.get("kpt_ema_alpha", 0.45))
-    h_ema_alpha = float(homo_cfg.get("h_ema_alpha", 0.45))
+    yolo_conf = float(homo_cfg.get("conf", 0.5))
+    kpt_conf_thresh = float(homo_cfg.get("kpt_conf", yolo_conf))
     max_frames = inf_cfg.get("max_frames")
-    stride = int(inf_cfg.get("frame_stride", 1))
-    log_interval = int(inf_cfg.get("log_interval", 20))
+    if max_frames is not None and int(max_frames) < 0:
+        max_frames = None
+    yolo_stride = max(1, int(homo_cfg.get("yolo_stride", inf_cfg.get("frame_stride", 3))))
     write_video = bool(homo_cfg.get("write_video", True))
-    draw_wireframe = bool(homo_cfg.get("draw_wireframe", True))
-    draw_minimap = bool(homo_cfg.get("draw_minimap", True))
+    log_interval = max(1, int(inf_cfg.get("log_interval", 20)))
 
-    csv_output = out_dir / "keypoints_homography.csv"
-    profile_name = cfg.get("name", "homography")
-    videos_dir = Path(cfg.get("videos_output_dir", out_dir))
-    videos_dir.mkdir(parents=True, exist_ok=True)
-    video_output = Path(homo_cfg.get("video_output") or (videos_dir / f"homography_{profile_name}.mp4"))
+    border_margin_px = float(homo_cfg.get("border_margin_px", 10.0))
+    gating_radius_px = float(homo_cfg.get("gating_radius_px", 90.0))
+    ransac_thresh_px = float(homo_cfg.get("ransac_thresh_px", 8.0))
+    pass2_primary_thresh_px = float(homo_cfg.get("pass2_primary_thresh_px", 10.0))
+    pass2_secondary_thresh_px = float(homo_cfg.get("pass2_secondary_thresh_px", 6.0))
+    max_ema_alpha = float(homo_cfg.get("max_ema_alpha", 0.45))
+    max_consecutive_misses = int(homo_cfg.get("max_consecutive_misses", 15))
 
-    model = YOLO(model_path, task="pose")
-    kpt_shape = getattr(model.model, "kpt_shape", None)
-    num_model_kpts = int(kpt_shape[0]) if kpt_shape else 30
+    profile_name = cfg.get("name", model_format)
+    csv_metrics_path = out_dir / "keypoints_metrics.csv"
+    csv_corrected_path = out_dir / "keypoints_pasada2_corregidos.csv"
+    video_output_path = videos_dir / f"homography_{profile_name}.mp4"
 
-    pitch_cfg = SoccerPitchConfiguration()
-    specs = build_keypoint_dictionary(num_keypoints=num_model_kpts, config=pitch_cfg)
-    specs_by_idx = {s.model_idx: s for s in specs}
-    edges = build_edges_for_model(specs, config=pitch_cfg)
-
-    stabilizer = (
-        HomographyStabilizer(
-            max_jump_px=max_jump_px,
-            max_geom_err_m=max_geom_err_m,
-            max_hold_frames=max_hold_frames,
-            h_ema_alpha=h_ema_alpha,
-            kpt_ema_alpha=kpt_ema_alpha,
-            frame_stride=stride,
-        )
-        if stabilize
-        else None
+    print(
+        f"[HOMOGRAPHY] Modelo={model_path} ({model_format}) | Device={device} | "
+        f"YOLO cada {yolo_stride} frames | conf={yolo_conf:.2f} | kpt_conf={kpt_conf_thresh:.2f} | "
+        f"max_frames={max_frames}"
     )
 
+    model = YOLO(model_path, task="pose")
     video_info = sv.VideoInfo.from_video_path(video_path)
+    fw, fh = video_info.width, video_info.height
     total_frames = video_info.total_frames
     if max_frames is not None:
         total_frames = min(total_frames, max_frames) if total_frames else max_frames
 
-    frames_data: list[dict[str, Any]] = []
-    total_jumps_rejected = 0
+    # Panel izquierdo = cancha 2D proporcional + panel derecho = video anotado
+    canvas_w = int(CONFIG.length * 0.1) + 100
+    canvas_h = int(CONFIG.width * 0.1) + 100
+    panel_w = int(round(fh * canvas_w / canvas_h))
+    panel_size = (panel_w, fh)
+
+    all_vertices = np.array(CONFIG.vertices, dtype=np.float32)
+    panel_renderer = PitchPanelRenderer(panel_size=panel_size, all_vertices=all_vertices) if write_video else None
+    vertex_detected = sv.VertexAnnotator(color=sv.Color.from_hex("#FF1493"), radius=8)
+    vertex_projected = sv.VertexAnnotator(color=sv.Color.from_hex("#00BFFF"), radius=5)
+
+    out_video_info = sv.VideoInfo(
+        width=panel_w + fw,
+        height=fh,
+        fps=video_info.fps or 30,
+        total_frames=total_frames,
+    )
+    sink = sv.VideoSink(str(video_output_path), video_info=out_video_info) if write_video else None
+    if sink is not None:
+        sink.__enter__()
+
+    stabilizer = OpticalFlowEMAStabilizer(fw=fw, fh=fh, max_ema_alpha=max_ema_alpha)
+
+    processed_frames = 0
+    yolo_eval_frames = 0
+    valid_homographies = 0
+    ema_resets = 0
+    last_yolo_frame: Optional[int] = None
+    last_detected_pts: Optional[np.ndarray] = None
+    last_detected_labels: List[str] = []
+    all_dist_raw_m: List[float] = []
+    all_dist_ema_m: List[float] = []
     start_time = time.perf_counter()
 
-    # --- PASADA 1: Inferencia YOLO + detección de cortes + filtrado de saltos/derivas ---
-    with ThreadedOpenCVReader(video_path, max_frames=max_frames, stride=stride) as reader:
-        for frame_idx, frame in reader:
-            scene_cut = stabilizer.detect_scene_cut(frame) if stabilizer is not None else False
+    try:
+        # stride=1 es obligatorio para mantener el flujo óptico Lucas-Kanade cuadro a cuadro
+        with (
+            ThreadedOpenCVReader(video_path, max_frames=max_frames, stride=1) as reader,
+            open(csv_metrics_path, mode="w", newline="", encoding="utf-8") as f_metrics,
+            open(csv_corrected_path, mode="w", newline="", encoding="utf-8") as f_corr,
+        ):
+            w_metrics = csv.writer(f_metrics)
+            w_metrics.writerow([
+                "frame", "kpt_id", "det_px_x", "det_px_y", "proj_px_x", "proj_px_y",
+                "kpt_conf", "real_m_x", "real_m_y", "est_m_x", "est_m_y", "dist_m",
+            ])
 
-            result = model(
-                frame,
-                imgsz=imgsz,
-                conf=conf_thresh,
-                device=device,
-                verbose=False,
-            )[0]
+            w_corr = csv.writer(f_corr)
+            w_corr.writerow([
+                "frame", "kpt_id", "estado", "motivo", "usado_h", "kpt_conf",
+                "det_px_x", "det_px_y", "ema_px_x", "ema_px_y", "diff_px",
+                "real_m_x", "real_m_y", "ema_m_x", "ema_m_y", "dist_ema_m",
+                "n_inliers_h", "ema_reset",
+            ])
 
-            raw_records: list[dict[str, Any]] = []
-            if result.keypoints is not None and len(result.keypoints.data) > 0:
-                kpts_data = result.keypoints.data[0].cpu().numpy()
-                for idx, (x_px, y_px, k_conf) in enumerate(kpts_data):
-                    if idx >= len(specs) or float(k_conf) < kpt_conf_thresh:
-                        continue
-                    spec = specs[idx]
-                    raw_records.append({
-                        "keypoint_idx": spec.model_idx,
-                        "roboflow_id": spec.roboflow_id,
-                        "keypoint_name": spec.name,
-                        "confidence": float(k_conf),
-                        "det_x_px": float(x_px),
-                        "det_y_px": float(y_px),
-                        "raw_x_px": float(x_px),
-                        "raw_y_px": float(y_px),
-                        "real_x_m": spec.x_m,
-                        "real_y_m": spec.y_m,
-                        "proj_x_m": None,
-                        "proj_y_m": None,
-                        "real_x_px": None,
-                        "real_y_px": None,
-                        "dist_m": None,
-                        "is_inlier": False,
-                        "is_outlier": False,
-                        "source": "detected",
-                        "color_bgr": spec.color_bgr,
-                    })
-
-            if stabilizer is not None:
-                active_records, outlier_records = stabilizer.update_keypoints(
-                    frame_idx=frame_idx,
-                    raw_records=raw_records,
-                    specs_by_idx=specs_by_idx,
-                )
-                total_jumps_rejected += len(outlier_records)
-
-                h_cand = None
-                if len(active_records) >= 4:
-                    src_px = np.array([[r["det_x_px"], r["det_y_px"]] for r in active_records], dtype=np.float32)
-                    dst_m = np.array([[r["real_x_m"], r["real_y_m"]] for r in active_records], dtype=np.float32)
-                    h_cand, _ = compute_homography(
-                        src_px, dst_m, ransac_thresh_m=ransac_thresh_m, refine_inliers=True
-                    )
-                stabilizer.stabilize_homography(frame_idx, h_cand, frame.shape[:2])
-                h_matrix = None
-            else:
-                active_records = raw_records
-                outlier_records = []
-                h_matrix = None
-                if len(active_records) >= 4:
-                    src_px = np.array([[r["det_x_px"], r["det_y_px"]] for r in active_records], dtype=np.float32)
-                    dst_m = np.array([[r["real_x_m"], r["real_y_m"]] for r in active_records], dtype=np.float32)
-                    h_matrix, _ = compute_homography(
-                        src_px, dst_m, ransac_thresh_m=ransac_thresh_m, refine_inliers=True
-                    )
-                    if h_matrix is not None:
-                        proj_m = project_points(h_matrix, src_px)
-                        dists_m = compute_distances_m(proj_m, dst_m)
-                        reproj_px = reproject_real_to_px(h_matrix, dst_m)
-                        for i_r, (r, (px_m, py_m), d_m) in enumerate(zip(active_records, proj_m, dists_m)):
-                            r["proj_x_m"] = float(px_m)
-                            r["proj_y_m"] = float(py_m)
-                            r["dist_m"] = float(d_m)
-                            r["is_inlier"] = bool(d_m <= ransac_thresh_m)
-                            r["is_outlier"] = not r["is_inlier"]
-                            if reproj_px is not None:
-                                r["real_x_px"] = float(reproj_px[i_r, 0])
-                                r["real_y_px"] = float(reproj_px[i_r, 1])
-
-            frames_data.append({
-                "frame_idx": frame_idx,
-                "scene_cut": scene_cut,
-                "active_records": active_records,
-                "outlier_records": outlier_records,
-                "h_matrix": h_matrix,
-            })
-
-            processed = len(frames_data)
-            if processed % log_interval == 0 or (total_frames and frame_idx + 1 >= total_frames):
-                elapsed = time.perf_counter() - start_time
-                fps = processed / elapsed if elapsed > 0 else 0.0
-                pct = ((frame_idx + 1) / total_frames) * 100 if total_frames else 0.0
-                print(
-                    f"[HOMOGRAPHY Pasada 1/2] Frame {frame_idx + 1}/{total_frames} ({pct:.1f}%) "
-                    f"| {fps:.2f} FPS | Kpts: {len(active_records)}",
-                    flush=True,
-                )
-
-    # --- PASADA 2: EMA Doble Pasado (Forward + Backward) sin desfase ---
-    if stabilizer is not None:
-        print("[HOMOGRAPHY Pasada 2/2] Aplicando EMA doble pasado (forward + backward)...", flush=True)
-        stabilizer.apply_double_pass_ema(
-            frames_data=frames_data,
-            specs_by_idx=specs_by_idx,
-            ransac_thresh_m=ransac_thresh_m,
-        )
-
-    # --- Guardar CSV y estadísticas ---
-    frames_with_kpts = 0
-    frames_with_valid_h = 0
-    total_kpts_detected = 0
-    all_dists_m: list[float] = []
-
-    with open(csv_output, mode="w", newline="", encoding="utf-8") as csv_file:
-        writer = csv.writer(csv_file)
-        writer.writerow([
-            "frame",
-            "keypoint_idx",
-            "roboflow_id",
-            "keypoint_name",
-            "confidence",
-            "det_x_px",
-            "det_y_px",
-            "real_x_m",
-            "real_y_m",
-            "proj_x_m",
-            "proj_y_m",
-            "dist_m",
-            "homography_valid",
-            "num_kpts_frame",
-            "raw_x_px",
-            "raw_y_px",
-            "real_x_px",
-            "real_y_px",
-            "is_inlier",
-            "is_outlier",
-            "source",
-        ])
-
-        for fd in frames_data:
-            frame_idx = fd["frame_idx"]
-            active_records = fd["active_records"]
-            outlier_records = fd["outlier_records"]
-            h_matrix = fd["h_matrix"]
-            h_valid = h_matrix is not None
-
-            num_kpts_frame = len(active_records)
-            if num_kpts_frame > 0:
-                frames_with_kpts += 1
-                total_kpts_detected += num_kpts_frame
-            if h_valid:
-                frames_with_valid_h += 1
-
-            for r in active_records + outlier_records:
-                if r.get("dist_m") is not None and r.get("is_inlier", False):
-                    all_dists_m.append(float(r["dist_m"]))
-                writer.writerow([
-                    frame_idx,
-                    r["keypoint_idx"],
-                    r["roboflow_id"],
-                    r["keypoint_name"],
-                    f"{r['confidence']:.4f}",
-                    f"{r['det_x_px']:.2f}",
-                    f"{r['det_y_px']:.2f}",
-                    f"{r['real_x_m']:.2f}",
-                    f"{r['real_y_m']:.2f}",
-                    f"{r['proj_x_m']:.2f}" if r["proj_x_m"] is not None else "",
-                    f"{r['proj_y_m']:.2f}" if r["proj_y_m"] is not None else "",
-                    f"{r['dist_m']:.4f}" if r["dist_m"] is not None else "",
-                    h_valid,
-                    num_kpts_frame,
-                    f"{r['raw_x_px']:.2f}",
-                    f"{r['raw_y_px']:.2f}",
-                    f"{r['real_x_px']:.2f}" if r.get("real_x_px") is not None else "",
-                    f"{r['real_y_px']:.2f}" if r.get("real_y_px") is not None else "",
-                    r.get("is_inlier", False),
-                    r.get("is_outlier", False),
-                    r.get("source", "detected"),
-                ])
-
-    # --- Renderizado final del video ---
-    if write_video:
-        print(f"[HOMOGRAPHY] Renderizando video final en {video_output}...", flush=True)
-        out_video_info = sv.VideoInfo(
-            width=video_info.width,
-            height=video_info.height,
-            fps=max(1, round(video_info.fps / stride)) if video_info.fps else 30,
-            total_frames=video_info.total_frames,
-        )
-        by_frame_idx = {fd["frame_idx"]: fd for fd in frames_data}
-        with ThreadedOpenCVReader(video_path, max_frames=max_frames, stride=stride) as reader, sv.VideoSink(
-            str(video_output), video_info=out_video_info
-        ) as sink:
             for frame_idx, frame in reader:
-                fd = by_frame_idx.get(frame_idx)
-                if fd is None:
-                    sink.write_frame(frame)
-                    continue
-                active_records = fd["active_records"]
-                outlier_records = fd["outlier_records"]
-                h_matrix = fd["h_matrix"]
-                render_records = (
-                    [r for r in active_records if r.get("is_inlier", False)]
-                    if h_matrix is not None
-                    else active_records
-                )
-                annotated = render_homography_frame(
-                    frame=frame,
-                    frame_idx=frame_idx,
-                    detected_records=render_records,
-                    homography_matrix=h_matrix,
-                    pitch_cfg=pitch_cfg,
-                    specs=specs,
-                    edges=edges,
-                    draw_wireframe=draw_wireframe,
-                    draw_minimap=draw_minimap,
-                    rejected_count=len(outlier_records) + (len(active_records) - len(render_records)),
-                )
-                sink.write_frame(annotated)
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                stabilizer.track_step(gray)
 
-    elapsed_total = time.perf_counter() - start_time
-    processed_frames = len(frames_data)
-    return {
-        "csv_homography": str(csv_output),
-        "video_homography": str(video_output) if write_video else None,
+                pitch_to_frame: Optional[ViewTransformer] = None
+                frame_to_pitch: Optional[ViewTransformer] = None
+
+                if frame_idx % yolo_stride == 0:
+                    yolo_eval_frames += 1
+                    last_yolo_frame = frame_idx
+
+                    result = model(
+                        frame,
+                        imgsz=imgsz,
+                        conf=yolo_conf,
+                        device=device,
+                        verbose=False,
+                    )[0]
+                    kp = sv.KeyPoints.from_ultralytics(result)
+
+                    if len(kp.xy) > 0:
+                        xy_all = np.asarray(kp.xy[0], dtype=np.float32)
+                        n_model_kpts = min(len(xy_all), len(MODEL_VERTICES))
+                        xy_all = xy_all[:n_model_kpts]
+                        if kp.confidence is not None and len(kp.confidence) > 0:
+                            conf_all = np.asarray(kp.confidence[0][:n_model_kpts], dtype=np.float32)
+                        else:
+                            conf_all = np.ones(n_model_kpts, dtype=np.float32)
+
+                        mask = conf_all > kpt_conf_thresh
+                    else:
+                        xy_all = np.empty((0, 2), dtype=np.float32)
+                        conf_all = np.empty((0,), dtype=np.float32)
+                        mask = np.zeros((0,), dtype=bool)
+
+                    if mask.any():
+                        det_idx = np.flatnonzero(mask)
+                        frame_pts = xy_all[det_idx]
+                        pitch_pts = MODEL_VERTICES[det_idx]
+                        confs = conf_all[det_idx]
+                        labels = [MODEL_KEYPOINT_LABELS[i] for i in det_idx]
+                        last_detected_pts = frame_pts
+                        last_detected_labels = labels
+
+                        h_meas, used_mask, n_prim, reasons = solve_homography_two_pass(
+                            labels=labels,
+                            frame_pts=frame_pts,
+                            pitch_pts=pitch_pts,
+                            confs=confs,
+                            fw=fw,
+                            fh=fh,
+                            h_gate=stabilizer.h_ema,
+                            lk_inliers=stabilizer.last_lk_inliers,
+                            border_margin_px=border_margin_px,
+                            gating_radius_px=gating_radius_px,
+                            ransac_thresh_px=ransac_thresh_px,
+                            pass2_primary_thresh_px=pass2_primary_thresh_px,
+                            pass2_secondary_thresh_px=pass2_secondary_thresh_px,
+                            secondary_ids=SECONDARY_KPT_IDS,
+                        )
+
+                        if h_meas is not None:
+                            h_ema, is_reset = stabilizer.update_ema(h_meas, int(used_mask.sum()), n_prim)
+                            valid_homographies += 1
+                            if is_reset:
+                                ema_resets += 1
+
+                            pitch_to_frame = ViewTransformer.from_matrix(h_ema)
+                            frame_to_pitch = pitch_to_frame.inverse()
+
+                            meas_p2f = ViewTransformer.from_matrix(h_meas)
+                            meas_f2p = meas_p2f.inverse()
+
+                            proj_raw_px = meas_p2f.transform_points(pitch_pts)
+                            est_raw_cm = meas_f2p.transform_points(frame_pts)
+
+                            ema_px = pitch_to_frame.transform_points(pitch_pts)
+                            ema_cm = frame_to_pitch.transform_points(frame_pts)
+
+                            n_inl_h = int(used_mask.sum())
+                            reset_flag = 1 if is_reset else 0
+
+                            for i, kpt_id in enumerate(labels):
+                                rx_m, ry_m = pitch_pts[i, 0] / 100.0, pitch_pts[i, 1] / 100.0
+                                erx_m, ery_m = est_raw_cm[i, 0] / 100.0, est_raw_cm[i, 1] / 100.0
+                                dist_raw_m = float(np.hypot(rx_m - erx_m, ry_m - ery_m))
+                                all_dist_raw_m.append(dist_raw_m)
+
+                                w_metrics.writerow([
+                                    frame_idx, kpt_id,
+                                    f"{frame_pts[i, 0]:.2f}", f"{frame_pts[i, 1]:.2f}",
+                                    f"{proj_raw_px[i, 0]:.2f}", f"{proj_raw_px[i, 1]:.2f}",
+                                    f"{confs[i]:.4f}",
+                                    f"{rx_m:.3f}", f"{ry_m:.3f}",
+                                    f"{erx_m:.3f}", f"{ery_m:.3f}",
+                                    f"{dist_raw_m:.3f}",
+                                ])
+
+                                emx_m, emy_m = ema_cm[i, 0] / 100.0, ema_cm[i, 1] / 100.0
+                                diff_px = float(np.hypot(frame_pts[i, 0] - ema_px[i, 0], frame_pts[i, 1] - ema_px[i, 1]))
+                                dist_ema_m = float(np.hypot(rx_m - emx_m, ry_m - emy_m))
+                                is_used = bool(used_mask[i])
+                                estado = "aceptado" if is_used else "rechazado"
+                                motivo = reasons[i] if not is_used else "ok"
+                                if is_used:
+                                    all_dist_ema_m.append(dist_ema_m)
+
+                                w_corr.writerow([
+                                    frame_idx, kpt_id, estado, motivo, 1 if is_used else 0,
+                                    f"{confs[i]:.4f}",
+                                    f"{frame_pts[i, 0]:.2f}", f"{frame_pts[i, 1]:.2f}",
+                                    f"{ema_px[i, 0]:.2f}", f"{ema_px[i, 1]:.2f}",
+                                    f"{diff_px:.2f}",
+                                    f"{rx_m:.3f}", f"{ry_m:.3f}",
+                                    f"{emx_m:.3f}", f"{emy_m:.3f}",
+                                    f"{dist_ema_m:.3f}",
+                                    n_inl_h, reset_flag,
+                                ])
+                        else:
+                            stabilizer.consecutive_yolo_misses += 1
+                            if stabilizer.consecutive_yolo_misses > max_consecutive_misses:
+                                stabilizer.h_ema = None
+
+                            # Registrar keypoints rechazados en el CSV de diagnóstico si hay EMA previo
+                            if stabilizer.h_ema is not None:
+                                fallback_p2f = ViewTransformer.from_matrix(stabilizer.h_ema)
+                                fallback_f2p = fallback_p2f.inverse()
+                                ema_px = fallback_p2f.transform_points(pitch_pts)
+                                ema_cm = fallback_f2p.transform_points(frame_pts)
+                                for i, kpt_id in enumerate(labels):
+                                    rx_m, ry_m = pitch_pts[i, 0] / 100.0, pitch_pts[i, 1] / 100.0
+                                    emx_m, emy_m = ema_cm[i, 0] / 100.0, ema_cm[i, 1] / 100.0
+                                    diff_px = float(np.hypot(frame_pts[i, 0] - ema_px[i, 0], frame_pts[i, 1] - ema_px[i, 1]))
+                                    dist_ema_m = float(np.hypot(rx_m - emx_m, ry_m - emy_m))
+                                    w_corr.writerow([
+                                        frame_idx, kpt_id, "rechazado", "sin_homografia", 0,
+                                        f"{confs[i]:.4f}",
+                                        f"{frame_pts[i, 0]:.2f}", f"{frame_pts[i, 1]:.2f}",
+                                        f"{ema_px[i, 0]:.2f}", f"{ema_px[i, 1]:.2f}",
+                                        f"{diff_px:.2f}",
+                                        f"{rx_m:.3f}", f"{ry_m:.3f}",
+                                        f"{emx_m:.3f}", f"{emy_m:.3f}",
+                                        f"{dist_ema_m:.3f}",
+                                        0, 0,
+                                    ])
+                    else:
+                        last_detected_pts = None
+                        last_detected_labels = []
+                        stabilizer.consecutive_yolo_misses += 1
+                        if stabilizer.consecutive_yolo_misses > max_consecutive_misses:
+                            stabilizer.h_ema = None
+
+                # Usar EMA propagado por Optical Flow en cualquier frame (YOLO o intermedio)
+                if pitch_to_frame is None and stabilizer.h_ema is not None:
+                    try:
+                        pitch_to_frame = ViewTransformer.from_matrix(stabilizer.h_ema)
+                        frame_to_pitch = pitch_to_frame.inverse()
+                    except np.linalg.LinAlgError:
+                        pitch_to_frame = None
+                        frame_to_pitch = None
+
+                if sink is not None and panel_renderer is not None:
+                    show_pts = last_detected_pts if frame_idx == last_yolo_frame else None
+                    show_labels = last_detected_labels if frame_idx == last_yolo_frame else []
+
+                    left_panel = panel_renderer.render(
+                        frame=frame,
+                        frame_to_pitch=frame_to_pitch,
+                        detected_frame_pts=show_pts,
+                    )
+                    right_panel = annotate_video_frame(
+                        frame=frame,
+                        frame_idx=frame_idx,
+                        last_yolo_frame=last_yolo_frame,
+                        all_vertices=all_vertices,
+                        pitch_to_frame=pitch_to_frame,
+                        detected_frame_pts=show_pts,
+                        detected_labels=show_labels,
+                        vertex_detected=vertex_detected,
+                        vertex_projected=vertex_projected,
+                    )
+                    combined = np.hstack([left_panel, right_panel])
+                    sink.write_frame(combined)
+
+                processed_frames += 1
+                if processed_frames % log_interval == 0 or (total_frames and frame_idx + 1 >= total_frames):
+                    elapsed = time.perf_counter() - start_time
+                    fps = processed_frames / elapsed if elapsed > 0 else 0.0
+                    pct = ((frame_idx + 1) / total_frames) * 100 if total_frames else 0.0
+                    print(
+                        f"[HOMOGRAPHY] Frame {frame_idx + 1}/{total_frames} ({pct:.1f}%) "
+                        f"| {fps:.2f} FPS | H válidas: {valid_homographies}/{yolo_eval_frames}"
+                    )
+    finally:
+        if sink is not None:
+            sink.__exit__(None, None, None)
+
+    elapsed = time.perf_counter() - start_time
+    fps = processed_frames / elapsed if elapsed > 0 else 0.0
+    med_raw, p95_raw, max_raw = _safe_median_p95_max(all_dist_raw_m)
+    med_ema, p95_ema, max_ema = _safe_median_p95_max(all_dist_ema_m)
+
+    metrics: dict[str, Any] = {
+        "task": "homography",
+        "profile": profile_name,
+        "model_format": model_format,
+        "model": model_path,
+        "device": str(device),
         "processed_frames": processed_frames,
-        "frames_with_keypoints": frames_with_kpts,
-        "frames_with_valid_homography": frames_with_valid_h,
-        "total_keypoints_detected": total_kpts_detected,
-        "total_jumps_rejected": total_jumps_rejected,
-        "mean_dist_m": round(float(np.mean(all_dists_m)), 4) if all_dists_m else None,
-        "median_dist_m": round(float(np.median(all_dists_m)), 4) if all_dists_m else None,
-        "max_dist_m": round(float(np.max(all_dists_m)), 4) if all_dists_m else None,
-        "elapsed_s": round(elapsed_total, 2),
-        "fps": round(processed_frames / elapsed_total, 2) if elapsed_total > 0 else 0.0,
+        "yolo_eval_frames": yolo_eval_frames,
+        "yolo_stride": yolo_stride,
+        "valid_homographies": valid_homographies,
+        "homography_rate": round(valid_homographies / yolo_eval_frames, 4) if yolo_eval_frames else 0.0,
+        "ema_resets": ema_resets,
+        "raw_median_dist_m": round(med_raw, 4) if med_raw is not None else None,
+        "raw_p95_dist_m": round(p95_raw, 4) if p95_raw is not None else None,
+        "raw_max_dist_m": round(max_raw, 4) if max_raw is not None else None,
+        "ema_median_dist_m": round(med_ema, 4) if med_ema is not None else None,
+        "ema_p95_dist_m": round(p95_ema, 4) if p95_ema is not None else None,
+        "ema_max_dist_m": round(max_ema, 4) if max_ema is not None else None,
+        "elapsed_s": round(elapsed, 2),
+        "fps": round(fps, 2),
+        "csv_homography": str(csv_metrics_path),
+        "csv_corrected": str(csv_corrected_path),
+        "video_homography": str(video_output_path) if write_video else None,
     }
+    return metrics

@@ -1,175 +1,185 @@
-"""Renderizado visual de keypoints detectados, keypoint real (H^-1), distancia en metros y minimapa 2D."""
+"""Renderizado de cancha 2D (panel izquierdo) y anotación de video (panel derecho)."""
 
-from typing import Sequence
+from typing import List, Optional, Tuple
 import cv2
 import numpy as np
-from homography.geometry import project_points
-from homography.pitch_config import PitchKeypointSpec, SoccerPitchConfiguration
+import supervision as sv
+
+from homography.geometry import ViewTransformer, pitch_polylines, pitch_spots, project_h
+from homography.pitch_config import CONFIG, SoccerPitchConfiguration
+
+LINE_COLOR = (255, 191, 0)      # BGR (#00BFFF)
+OBSERVED_COLOR = (0, 215, 255)  # BGR contorno zona observada
 
 
-def _draw_label_box(
-    img: np.ndarray,
-    text: str,
-    org: tuple[int, int],
-    bg_color: tuple[int, int, int] = (20, 20, 20),
-    text_color: tuple[int, int, int] = (255, 255, 255),
-    font_scale: float = 0.42,
-    thickness: int = 1,
-) -> None:
-    """Dibuja texto legible con fondo oscuro."""
-    font = cv2.FONT_HERSHEY_SIMPLEX
-    (tw, th), baseline = cv2.getTextSize(text, font, font_scale, thickness)
-    h_img, w_img = img.shape[:2]
-    x = max(4, min(org[0], w_img - tw - 8))
-    y = max(th + 6, min(org[1], h_img - baseline - 4))
-    cv2.rectangle(img, (x - 3, y - th - 3), (x + tw + 3, y + baseline + 3), bg_color, -1)
-    cv2.putText(img, text, (x, y), font, font_scale, text_color, thickness, cv2.LINE_AA)
+def pitch_to_canvas_matrix(scale: float, padding: int) -> np.ndarray:
+    return np.array([[scale, 0, padding], [0, scale, padding], [0, 0, 1]], dtype=np.float64)
 
 
-def _draw_real_marker(img: np.ndarray, x: int, y: int, size: int = 7) -> None:
-    """Dibuja un rombo con cruz para representar la posición real del keypoint."""
-    pts = np.array([[x, y - size], [x + size, y], [x, y + size], [x - size, y]], dtype=np.int32)
-    cv2.polylines(img, [pts], isClosed=True, color=(0, 235, 255), thickness=2, lineType=cv2.LINE_AA)
-    cv2.line(img, (x - 4, y), (x + 4, y), (255, 255, 255), 1, cv2.LINE_AA)
-    cv2.line(img, (x, y - 4), (x, y + 4), (255, 255, 255), 1, cv2.LINE_AA)
-
-
-def _draw_minimap(
-    canvas_w: int,
-    canvas_h: int,
-    pitch_cfg: SoccerPitchConfiguration,
-    specs: Sequence[PitchKeypointSpec],
-    edges: Sequence[tuple[int, int]],
-    detected_records: list[dict],
+def draw_projected_polylines(
+    image: np.ndarray,
+    polylines: List[np.ndarray],
+    m: np.ndarray,
+    color: Tuple[int, int, int],
+    thickness: int,
 ) -> np.ndarray:
-    """Dibuja un minimapa 2D de la cancha con puntos reales vs proyectados."""
-    pad = 12
-    mm = np.full((canvas_h, canvas_w, 3), (26, 72, 30), dtype=np.uint8)
-    length_m = pitch_cfg.length / 100.0
-    width_m = pitch_cfg.width / 100.0
-    scale_x = (canvas_w - 2 * pad) / length_m
-    scale_y = (canvas_h - 2 * pad) / width_m
-
-    def to_mm(xm: float, ym: float) -> tuple[int, int]:
-        return (int(round(pad + xm * scale_x)), int(round(pad + ym * scale_y)))
-
-    line_col = (210, 225, 210)
-    for a_idx, b_idx in edges:
-        pa = to_mm(specs[a_idx].x_m, specs[a_idx].y_m)
-        pb = to_mm(specs[b_idx].x_m, specs[b_idx].y_m)
-        cv2.line(mm, pa, pb, line_col, 1, cv2.LINE_AA)
-
-    center_pt = to_mm(length_m / 2.0, width_m / 2.0)
-    radius_px = int(round((pitch_cfg.centre_circle_radius / 100.0) * scale_x))
-    cv2.circle(mm, center_pt, radius_px, line_col, 1, cv2.LINE_AA)
-
-    for rec in detected_records:
-        real_pt = to_mm(rec["real_x_m"], rec["real_y_m"])
-        cv2.circle(mm, real_pt, 4, (0, 235, 255), 1, cv2.LINE_AA)
-        if rec["proj_x_m"] is not None and rec["proj_y_m"] is not None:
-            proj_pt = to_mm(rec["proj_x_m"], rec["proj_y_m"])
-            if 0 <= proj_pt[0] < canvas_w and 0 <= proj_pt[1] < canvas_h:
-                cv2.line(mm, real_pt, proj_pt, (0, 215, 255), 1, cv2.LINE_AA)
-                cv2.circle(mm, proj_pt, 3, rec["color_bgr"], -1, cv2.LINE_AA)
-
-    cv2.rectangle(mm, (0, 0), (canvas_w - 1, canvas_h - 1), (180, 180, 180), 1)
-    return mm
+    h, w = image.shape[:2]
+    bound = 4 * max(h, w)
+    for line in polylines:
+        xy, valid = project_h(line, m)
+        valid &= (np.abs(xy[:, 0]) < bound) & (np.abs(xy[:, 1]) < bound)
+        idx = np.flatnonzero(valid)
+        if idx.size < 2:
+            continue
+        for seg in np.split(idx, np.where(np.diff(idx) > 1)[0] + 1):
+            if len(seg) >= 2:
+                cv2.polylines(image, [np.round(xy[seg]).astype(np.int32)], False, color, thickness, cv2.LINE_AA)
+    return image
 
 
-def render_homography_frame(
+def draw_projected_spots(image: np.ndarray, m: np.ndarray, color, radius: int) -> np.ndarray:
+    xy, valid = project_h(pitch_spots(CONFIG), m)
+    h, w = image.shape[:2]
+    for (x, y), ok in zip(xy, valid):
+        if ok and 0 <= x < w and 0 <= y < h:
+            cv2.circle(image, (int(x), int(y)), radius, color, -1, cv2.LINE_AA)
+    return image
+
+
+def draw_pitch(
+    config: SoccerPitchConfiguration,
+    background_color: sv.Color = sv.Color(34, 139, 34),
+    line_color: sv.Color = sv.Color.WHITE,
+    padding: int = 50,
+    line_thickness: int = 4,
+    point_radius: int = 8,
+    scale: float = 0.1,
+) -> np.ndarray:
+    w = int(config.length * scale) + 2 * padding
+    h = int(config.width * scale) + 2 * padding
+    pitch_image = np.ones((h, w, 3), dtype=np.uint8) * np.array(background_color.as_bgr(), dtype=np.uint8)
+    m = pitch_to_canvas_matrix(scale, padding)
+    draw_projected_polylines(pitch_image, pitch_polylines(config), m, line_color.as_bgr(), line_thickness)
+    draw_projected_spots(pitch_image, m, line_color.as_bgr(), point_radius)
+    return pitch_image
+
+
+def draw_points_on_pitch(
+    xy: np.ndarray,
+    face_color: sv.Color,
+    edge_color: sv.Color,
+    radius: int,
+    thickness: int,
+    pitch: np.ndarray,
+    padding: int = 50,
+    scale: float = 0.1,
+) -> np.ndarray:
+    ph, pw = pitch.shape[:2]
+    for point in xy:
+        sx = int(round(point[0] * scale)) + padding
+        sy = int(round(point[1] * scale)) + padding
+        if 0 <= sx < pw and 0 <= sy < ph:
+            cv2.circle(pitch, (sx, sy), radius, face_color.as_bgr(), -1)
+            cv2.circle(pitch, (sx, sy), radius, edge_color.as_bgr(), thickness)
+    return pitch
+
+
+class PitchPanelRenderer:
+    """Cachea la plantilla 2D y la grilla de píxeles para renderizar rápido cada frame."""
+
+    def __init__(
+        self,
+        panel_size: Tuple[int, int],
+        all_vertices: np.ndarray,
+        padding: int = 50,
+        scale: float = 0.1,
+    ) -> None:
+        self.panel_size = panel_size
+        self.all_vertices = all_vertices
+        self.padding = padding
+        self.scale = scale
+        self.s = pitch_to_canvas_matrix(scale, padding)
+        self.polylines = pitch_polylines(CONFIG)
+        self.base_pitch = draw_pitch(CONFIG, padding=padding, scale=scale)
+        self.ph, self.pw = self.base_pitch.shape[:2]
+        gx, gy = np.meshgrid(np.arange(self.pw), np.arange(self.ph))
+        self.grid = np.stack([gx.ravel(), gy.ravel()], axis=1).astype(np.float64)
+
+    def render(
+        self,
+        frame: Optional[np.ndarray] = None,
+        frame_to_pitch: Optional[ViewTransformer] = None,
+        detected_frame_pts: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
+        pitch = self.base_pitch.copy()
+        if frame is not None and frame_to_pitch is not None:
+            fh, fw = frame.shape[:2]
+            m = self.s @ frame_to_pitch.m
+            try:
+                m_inv = np.linalg.inv(m)
+            except np.linalg.LinAlgError:
+                m_inv = None
+            if m_inv is not None:
+                warped = cv2.warpPerspective(frame, m, (self.pw, self.ph))
+                src, valid = project_h(self.grid, m_inv)
+                valid &= (src[:, 0] >= 0) & (src[:, 0] < fw) & (src[:, 1] >= 0) & (src[:, 1] < fh)
+                mask = valid.reshape(self.ph, self.pw)
+                pitch[mask] = cv2.addWeighted(warped, 0.75, pitch, 0.25, 0)[mask]
+                draw_projected_polylines(pitch, self.polylines, self.s, (255, 255, 255), 2)
+                contours, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                cv2.drawContours(pitch, contours, -1, OBSERVED_COLOR, 3, cv2.LINE_AA)
+
+        draw_points_on_pitch(
+            self.all_vertices, sv.Color.from_hex("#00BFFF"), sv.Color.BLACK,
+            6, 1, pitch, self.padding, self.scale,
+        )
+        if frame_to_pitch is not None and detected_frame_pts is not None and len(detected_frame_pts) > 0:
+            draw_points_on_pitch(
+                frame_to_pitch.transform_points(detected_frame_pts),
+                sv.Color.from_hex("#FF1493"), sv.Color.BLACK,
+                8, 2, pitch, self.padding, self.scale,
+            )
+        return cv2.resize(pitch, self.panel_size, interpolation=cv2.INTER_AREA)
+
+
+def draw_labels(image: np.ndarray, xy: np.ndarray, labels: List[str]) -> np.ndarray:
+    for (x, y), label in zip(xy.astype(int), labels):
+        cv2.putText(image, label, (x + 8, y - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4, cv2.LINE_AA)
+        cv2.putText(image, label, (x + 8, y - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2, cv2.LINE_AA)
+    return image
+
+
+def annotate_video_frame(
     frame: np.ndarray,
     frame_idx: int,
-    detected_records: list[dict],
-    homography_matrix: np.ndarray | None,
-    pitch_cfg: SoccerPitchConfiguration,
-    specs: Sequence[PitchKeypointSpec],
-    edges: Sequence[tuple[int, int]],
-    draw_wireframe: bool = True,
-    draw_minimap: bool = True,
-    rejected_count: int = 0,
+    last_yolo_frame: Optional[int],
+    all_vertices: np.ndarray,
+    pitch_to_frame: Optional[ViewTransformer],
+    detected_frame_pts: Optional[np.ndarray],
+    detected_labels: List[str],
+    vertex_detected: sv.VertexAnnotator,
+    vertex_projected: sv.VertexAnnotator,
 ) -> np.ndarray:
-    """Dibuja puntos detectados, keypoint real reproyectado (H^-1), distancia en metros y HUD."""
-    out = frame.copy()
-    h_img, w_img = out.shape[:2]
+    """Anota el panel derecho con wireframe, puntos proyectados, detectados y HUD."""
+    annotated = frame.copy()
+    fh, fw = annotated.shape[:2]
 
-    dists = [r["dist_m"] for r in detected_records if r["dist_m"] is not None]
-    mean_dist = float(np.mean(dists)) if dists else None
-    max_dist = float(np.max(dists)) if dists else None
+    if pitch_to_frame is not None:
+        draw_projected_polylines(annotated, pitch_polylines(CONFIG), pitch_to_frame.m, LINE_COLOR, 2)
+        draw_projected_spots(annotated, pitch_to_frame.m, LINE_COLOR, 5)
+        all_xy, valid = project_h(all_vertices, pitch_to_frame.m)
+        valid &= (all_xy[:, 0] >= 0) & (all_xy[:, 0] < fw) & (all_xy[:, 1] >= 0) & (all_xy[:, 1] < fh)
+        if valid.any():
+            annotated = vertex_projected.annotate(annotated, sv.KeyPoints(xy=all_xy[valid][np.newaxis].astype(np.float32)))
 
-    # 1. Reproyectar wireframe de la cancha si la homografía es estable
-    if draw_wireframe and homography_matrix is not None and (mean_dist is None or mean_dist < 8.0):
-        try:
-            inv_h = np.linalg.inv(homography_matrix)
-            real_pts_m = np.array([[s.x_m, s.y_m] for s in specs], dtype=np.float32)
-            reproj_px = project_points(inv_h, real_pts_m)
-            for a_idx, b_idx in edges:
-                pa = reproj_px[a_idx]
-                pb = reproj_px[b_idx]
-                if (
-                    -w_img < pa[0] < 2 * w_img
-                    and -h_img < pa[1] < 2 * h_img
-                    and -w_img < pb[0] < 2 * w_img
-                    and -h_img < pb[1] < 2 * h_img
-                ):
-                    cv2.line(
-                        out,
-                        (int(round(pa[0])), int(round(pa[1]))),
-                        (int(round(pb[0])), int(round(pb[1]))),
-                        (255, 220, 80),
-                        1,
-                        cv2.LINE_AA,
-                    )
-        except np.linalg.LinAlgError:
-            pass
+    if detected_frame_pts is not None and len(detected_frame_pts) > 0:
+        annotated = vertex_detected.annotate(annotated, sv.KeyPoints(xy=detected_frame_pts[np.newaxis]))
+        annotated = draw_labels(annotated, detected_frame_pts, detected_labels)
 
-    # 2. Dibujar cada keypoint detectado + su keypoint real (H^-1) + etiqueta
-    for rec in detected_records:
-        px = int(round(rec["det_x_px"]))
-        py = int(round(rec["det_y_px"]))
-        color = rec["color_bgr"]
-        is_held = rec.get("source") == "held"
-
-        # Keypoint real reproyectado desde coordenadas reales de cancha
-        rx_px = rec.get("real_x_px")
-        ry_px = rec.get("real_y_px")
-        if rx_px is not None and ry_px is not None:
-            rx_i, ry_i = int(round(rx_px)), int(round(ry_px))
-            if -w_img // 2 < rx_i < int(1.5 * w_img) and -h_img // 2 < ry_i < int(1.5 * h_img):
-                cv2.line(out, (px, py), (rx_i, ry_i), (0, 235, 255), 1, cv2.LINE_AA)
-                _draw_real_marker(out, rx_i, ry_i, size=6)
-
-        # Keypoint detectado
-        if is_held:
-            cv2.circle(out, (px, py), 6, color, 2, cv2.LINE_AA)
-        else:
-            cv2.circle(out, (px, py), 6, color, -1, cv2.LINE_AA)
-        cv2.circle(out, (px, py), 8, (255, 255, 255), 1, cv2.LINE_AA)
-
-        dist_str = f" | d={rec['dist_m']:.2f}m" if rec["dist_m"] is not None else ""
-        label = (
-            f"#{rec['keypoint_idx']} px({px},{py}) "
-            f"real({rec['real_x_m']:.1f},{rec['real_y_m']:.1f})m{dist_str}"
-        )
-        _draw_label_box(out, label, (px + 10, py - 8), text_color=(245, 245, 245))
-
-    # 3. HUD superior izquierdo con leyenda
-    homo_status = "OK" if homography_matrix is not None else "INSUFICIENTE (<4 pts)"
-    mean_str = f"{mean_dist:.2f} m" if mean_dist is not None else "N/A"
-    max_str = f"{max_dist:.2f} m" if max_dist is not None else "N/A"
-    rej_str = f" | Saltos filtrados: {rejected_count}" if rejected_count > 0 else ""
-    hud_text = (
-        f"Frame {frame_idx} | Kpts: {len(detected_records)}/{len(specs)}{rej_str} | "
-        f"H: {homo_status} | Dist media: {mean_str} | Max: {max_str} | [Circulo=Detectado, Rombo=Real]"
-    )
-    _draw_label_box(out, hud_text, (12, 26), bg_color=(15, 18, 22), text_color=(80, 255, 180), font_scale=0.50)
-
-    # 4. Minimapa 2D en esquina inferior derecha
-    if draw_minimap and w_img >= 640 and h_img >= 360:
-        mm_w = min(320, max(200, w_img // 4))
-        mm_h = int(round(mm_w * (pitch_cfg.width / pitch_cfg.length)))
-        mm = _draw_minimap(mm_w, mm_h, pitch_cfg, specs, edges, detected_records)
-        x0 = w_img - mm_w - 14
-        y0 = h_img - mm_h - 14
-        out[y0 : y0 + mm_h, x0 : x0 + mm_w] = mm
-
-    return out
+    proc_str = str(last_yolo_frame) if last_yolo_frame is not None else "-"
+    hud = f"Frame: {frame_idx} | Proc: {proc_str}"
+    (tw, th), baseline = cv2.getTextSize(hud, cv2.FONT_HERSHEY_SIMPLEX, 0.65, 2)
+    x0, y0 = 12, fh - 16
+    cv2.rectangle(annotated, (x0 - 6, y0 - th - 6), (x0 + tw + 6, y0 + baseline + 4), (0, 0, 0), -1)
+    cv2.putText(annotated, hud, (x0, y0), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2, cv2.LINE_AA)
+    return annotated

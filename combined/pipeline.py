@@ -673,7 +673,7 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
 
             h_txt = "H: OK" if h_valid else "H: N/A"
             cv2.putText(panel, f"Jugadores: {len(p_list)} | Balon: {ball_status} | {h_txt}", (15, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.54, ball_hud_col, 2, cv2.LINE_AA)
-            cv2.putText(panel, "Plano 2D (120m x 70m)", (canvas_w - 190, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (180, 190, 200), 1, cv2.LINE_AA)
+            cv2.putText(panel, "Plano 2D (105m x 68m)", (canvas_w - 190, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (180, 190, 200), 1, cv2.LINE_AA)
 
             left = _annotate_left_panel_sv(
                 frame=frame,

@@ -1,74 +1,111 @@
-"""Pipeline standalone de homografía para procesar un video con el modelo .pt."""
+"""CLI standalone para ejecutar únicamente el módulo de homografía estabilizada."""
 
 import argparse
 import json
 from pathlib import Path
-from homography.infer import run_homography_inference
+from typing import Any
 
-DEFAULT_VIDEO_PATH = "G:/Mi unidad/ScoutingData/videosPartidos/ccVSutc_liga1max_2026_clausura_st.mp4"
-DEFAULT_MODEL_PATH = r"G:\Mi unidad\ScoutingData\modelos\Yolo\homography\homography_v3\weights\best.pt"
+from common.config_loader import load_config
+from homography.infer import infer_model_format, run_homography_inference
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Pipeline de homografía: detecta keypoints de cancha, calcula posiciones reales y distancia en metros."
+    parser = argparse.ArgumentParser(description="Homografía de cancha (YOLO Pose + Doble Pasada + LK + EMA)")
+    parser.add_argument("--config", default=None, help="YAML opcional de perfil (ej. configs/pt.yaml, configs/engine.yaml)")
+    parser.add_argument("--video", default=None, help="Ruta al video de entrada")
+    parser.add_argument("--model", default=None, help="Ruta al modelo de keypoints (.pt, .engine o OpenVINO)")
+    parser.add_argument(
+        "--format",
+        choices=["auto", "pt", "engine", "openvino"],
+        default="auto",
+        help="Formato de ejecución (.pt, .engine, openvino). Por defecto se infiere de --model.",
     )
-    parser.add_argument("--video", default=DEFAULT_VIDEO_PATH, help="Ruta al video de entrada (.mp4)")
-    parser.add_argument("--model", default=DEFAULT_MODEL_PATH, help="Ruta al modelo YOLO pose (.pt)")
-    parser.add_argument("--output-dir", default="outputs/homography", help="Directorio de salida para CSV, video y métricas")
-    parser.add_argument("--imgsz", type=int, default=1280, help="Resolución de inferencia")
-    parser.add_argument("--conf", type=float, default=0.25, help="Umbral de confianza de detección de cancha")
-    parser.add_argument("--kpt-conf", type=float, default=0.35, help="Umbral mínimo de confianza por keypoint")
-    parser.add_argument("--ransac-thresh-m", type=float, default=2.5, help="Umbral RANSAC en metros")
-    parser.add_argument("--max-frames", type=int, default=1000, help="Límite de frames a procesar (por defecto 5000; -1 para todo el video)")
-    parser.add_argument("--stride", type=int, default=1, help="Salto de frames (1 = todos)")
-    parser.add_argument("--device", default="0", help="Dispositivo ('0' para GPU CUDA o 'cpu')")
-    parser.add_argument("--no-wireframe", action="store_true", help="Desactiva el wireframe reproyectado")
-    parser.add_argument("--no-minimap", action="store_true", help="Desactiva el minimapa 2D en esquina")
-    parser.add_argument("--no-stabilize", action="store_true", help="Desactiva la estabilización temporal de keypoints y H")
+    parser.add_argument("--output-dir", default="outputs/homography", help="Directorio de salida")
+    parser.add_argument("--max-frames", type=int, default=None, help="Cantidad máxima de frames (-1 = todo el video)")
+    parser.add_argument(
+        "--frame-stride",
+        "--stride",
+        dest="frame_stride",
+        type=int,
+        default=None,
+        help="Intervalo de frames para inferencia YOLO (flujo óptico sigue corriendo cada frame)",
+    )
+    parser.add_argument("--imgsz", type=int, default=None, help="Resolución de entrada YOLO (ej. 1280)")
+    parser.add_argument("--conf", type=float, default=None, help="Confianza mínima YOLO/keypoints (default: 0.5)")
+    parser.add_argument("--kpt-conf", type=float, default=None, help="Umbral específico de keypoint (default: --conf)")
+    parser.add_argument("--device", default=None, help="Dispositivo (ej. 0, cpu)")
+    parser.add_argument("--no-video", action="store_true", help="Desactiva la escritura del video lado a lado")
+    parser.add_argument("--log-interval", type=int, default=None, help="Intervalo de logs en frames")
     return parser.parse_args()
+
+
+def _build_standalone_config(args: argparse.Namespace) -> dict[str, Any]:
+    if args.config:
+        cfg = load_config(
+            config_path=args.config,
+            task="homography",
+            video_override=args.video,
+            model_override=args.model,
+            output_dir_override=args.output_dir if args.output_dir != "outputs/homography" else None,
+            max_frames_override=args.max_frames,
+            frame_stride_override=args.frame_stride,
+            device_override=args.device,
+        )
+    else:
+        if not args.video or not args.model:
+            raise SystemExit("Debes especificar --video y --model cuando no proporcionas --config.")
+        out_dir = Path(args.output_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        fmt = infer_model_format(args.model, args.format)
+        cfg = {
+            "name": fmt,
+            "model_format": fmt,
+            "device": int(args.device) if args.device and args.device.isdigit() else (args.device or 0),
+            "video": args.video,
+            "model": args.model,
+            "task_output_dir": str(out_dir),
+            "videos_output_dir": str(out_dir),
+            "inference": {
+                "imgsz": args.imgsz if args.imgsz is not None else 1280,
+                "max_frames": None if (args.max_frames is not None and args.max_frames < 0) else args.max_frames,
+                "log_interval": args.log_interval if args.log_interval is not None else 20,
+            },
+            "homography": {
+                "conf": args.conf if args.conf is not None else 0.5,
+                "kpt_conf": args.kpt_conf if args.kpt_conf is not None else (args.conf if args.conf is not None else 0.5),
+                "yolo_stride": max(1, args.frame_stride) if args.frame_stride is not None else 3,
+                "write_video": not args.no_video,
+            },
+        }
+
+    inf = cfg.setdefault("inference", {})
+    homo = cfg.setdefault("homography", {})
+    if args.imgsz is not None:
+        inf["imgsz"] = args.imgsz
+    if args.log_interval is not None:
+        inf["log_interval"] = args.log_interval
+    if args.conf is not None:
+        homo["conf"] = args.conf
+        if args.kpt_conf is None:
+            homo["kpt_conf"] = args.conf
+    if args.kpt_conf is not None:
+        homo["kpt_conf"] = args.kpt_conf
+    if args.no_video:
+        homo["write_video"] = False
+    if args.format != "auto":
+        cfg["model_format"] = args.format
+    elif args.model:
+        cfg["model_format"] = infer_model_format(str(cfg["model"]))
+
+    return cfg
 
 
 def main() -> None:
     args = parse_args()
-    out_dir = Path(args.output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    device: int | str = int(args.device) if str(args.device).isdigit() else args.device
-    max_frames = None if (args.max_frames is not None and args.max_frames < 0) else args.max_frames
-
-    cfg = {
-        "name": "pt",
-        "model_format": "pt",
-        "device": device,
-        "video": args.video,
-        "model": args.model,
-        "task_output_dir": str(out_dir),
-        "videos_output_dir": str(out_dir),
-        "inference": {
-            "imgsz": args.imgsz,
-            "conf": args.conf,
-            "max_frames": max_frames,
-            "frame_stride": args.stride,
-            "log_interval": 20,
-        },
-        "homography": {
-            "conf": args.conf,
-            "kpt_conf": args.kpt_conf,
-            "ransac_thresh_m": args.ransac_thresh_m,
-            "stabilize": not args.no_stabilize,
-            "write_video": True,
-            "draw_wireframe": not args.no_wireframe,
-            "draw_minimap": not args.no_minimap,
-        },
-    }
-
+    cfg = _build_standalone_config(args)
     metrics = run_homography_inference(cfg)
-    metrics_path = out_dir / "metrics.json"
-    with open(metrics_path, mode="w", encoding="utf-8") as f:
-        json.dump(metrics, f, indent=2, ensure_ascii=False)
-
-    print(f"\n=== Pipeline de homografía finalizado. Métricas en {metrics_path} ===")
+    metrics_path = Path(cfg["task_output_dir"]) / "metrics.json"
+    metrics_path.write_text(json.dumps(metrics, indent=2, ensure_ascii=False), encoding="utf-8")
     print(json.dumps(metrics, indent=2, ensure_ascii=False))
 
 

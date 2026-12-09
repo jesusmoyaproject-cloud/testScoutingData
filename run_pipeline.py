@@ -23,6 +23,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-frames", type=int, default=None, help="Límite de frames (-1 para procesar todo el video)")
     parser.add_argument("--frame-stride", "--stride", dest="frame_stride", type=int, default=None, help="Procesar cada N frames (1 = todos)")
     parser.add_argument("--device", default=None, help="Sobreescribe device (ej. 0, cpu, intel:gpu)")
+    parser.add_argument("--format", choices=["auto", "pt", "engine", "openvino"], default=None, help="Formato de modelo (.pt, .engine, openvino)")
     return parser.parse_args()
 
 
@@ -57,6 +58,13 @@ def main() -> None:
             pp_metrics = run_player_postprocess(cfg, Path(metrics["csv_player"]))
             metrics["postprocess"] = pp_metrics
     elif args.task == "homography":
+        if args.homography_model and not args.model:
+            cfg["model"] = args.homography_model
+        if args.format is not None:
+            cfg["model_format"] = None if args.format == "auto" else args.format
+        elif args.model or args.homography_model:
+            from homography.infer import infer_model_format
+            cfg["model_format"] = infer_model_format(str(cfg["model"]))
         metrics = run_homography_inference(cfg)
     else:
         metrics = run_combined_2d_pipeline(cfg)

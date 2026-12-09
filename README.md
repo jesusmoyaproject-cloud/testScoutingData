@@ -63,3 +63,42 @@ Cada corrida guarda en `<output_dir>/<task>/`:
 - `detections_raw.csv` y `detections_clean.csv` (en `--task ball`).
 - `detections_player.csv` (en `--task player`).
 - `keypoints_homography.csv` (en `--task homography`).
+
+
+## Módulo `homography` (Estabilizado: Doble Pasada + Flujo Óptico LK + EMA)
+
+El módulo `homography` implementa la calibración FIFA `105m x 68m` (incluyendo arco D para `11/12/21/22`), resolución de homografía en doble pasada (mínimo 4 puntos, rescate de brazo de palanca y guard anti-colinealidad), seguimiento cuadro a cuadro por flujo óptico Lucas-Kanade y suavizado EMA sobre 4 anclas del viewport.
+
+### Ejecución vía `run_pipeline.py`
+
+```bash
+# Ejecutar con modelo PyTorch (.pt)
+python run_pipeline.py --config configs/pt.yaml --task homography --video ruta/video.mp4 --model ruta/modelo.pt --max-frames 300 --frame-stride 3
+
+# Ejecutar con modelo TensorRT (.engine)
+python run_pipeline.py --config configs/engine.yaml --task homography --video ruta/video.mp4 --model ruta/modelo.engine --max-frames -1 --frame-stride 3
+
+# Cambio explícito de formato aunque uses otro YAML base
+python run_pipeline.py --config configs/pt.yaml --task homography --format engine --model ruta/modelo.engine --video ruta/video.mp4 --max-frames 500
+```
+
+### Ejecución standalone (`homography.pipeline`)
+
+```bash
+python -m homography.pipeline --video ruta/video.mp4 --model ruta/modelo.pt --format pt --max-frames 300 --frame-stride 3 --output-dir outputs/homography
+python -m homography.pipeline --video ruta/video.mp4 --model ruta/modelo.engine --format engine --max-frames -1 --frame-stride 3 --output-dir outputs/homography
+```
+
+### Variables de entrada soportadas
+- `--video`: Ruta al video de entrada.
+- `--model`: Ruta al modelo YOLO Pose (`.pt`, `.engine` u OpenVINO).
+- `--format`: Formato de ejecución (`auto`, `pt`, `engine`, `openvino`). Con `auto` se infiere de la extensión del modelo.
+- `--max-frames`: Límite de frames a procesar (`-1` procesa todo el video).
+- `--frame-stride` / `--stride`: Cada cuántos frames corre YOLO (el flujo óptico corre siempre cuadro a cuadro).
+- `--device`: Dispositivo de inferencia (`0`, `cpu`, etc.).
+
+### Salidas generadas
+- `keypoints_metrics.csv`: Métricas por keypoint contra homografía medida.
+- `keypoints_pasada2_corregidos.csv`: Diagnóstico por keypoint (pasada 2, aceptado/rechazado, motivo, corrección EMA y distancia en metros).
+- `homography_<perfil>.mp4`: Video lado a lado (cancha 2D proyectada + frame anotado con HUD `Frame | Proc`).
+- `metrics.json`: Resumen de ejecución (`homography_rate`, median/p95/max en metros, FPS).

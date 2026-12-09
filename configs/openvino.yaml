@@ -59,4 +59,14 @@ player:
     render_video: true
 
 homography:
-  conf: 0.25
+  conf: 0.5
+  kpt_conf: 0.5
+  yolo_stride: 3
+  write_video: true
+  border_margin_px: 10.0
+  gating_radius_px: 90.0
+  ransac_thresh_px: 8.0
+  pass2_primary_thresh_px: 10.0
+  pass2_secondary_thresh_px: 6.0
+  max_ema_alpha: 0.45
+  max_consecutive_misses: 15

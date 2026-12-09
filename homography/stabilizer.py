@@ -1,17 +1,124 @@
-"""Estabilización temporal y geométrica de keypoints y homografía (incluye EMA doble pasado)."""
+"""Estabilización temporal con flujo óptico inter-frame + EMA geométrico sobre 4 anclas."""
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Optional, Tuple
 import cv2
 import numpy as np
+
 from homography.geometry import (
     compute_distances_m,
     compute_homography,
+    project_h,
     project_points,
     reproject_real_to_px,
 )
+from homography.pitch_config import CONFIG
 
 
+class OpticalFlowEMAStabilizer:
+    """Seguimiento inter-frame por flujo óptico (Lucas-Kanade) + EMA sobre 4 anclas del viewport."""
+
+    def __init__(self, fw: int, fh: int, max_ema_alpha: float = 0.45) -> None:
+        self.fw = fw
+        self.fh = fh
+        self.max_ema_alpha = max_ema_alpha
+        self.prev_gray: Optional[np.ndarray] = None
+        self.h_ema: Optional[np.ndarray] = None
+        self.frames_since_yolo: int = 0
+        self.consecutive_yolo_misses: int = 0
+        self.last_lk_inliers: int = 0
+        self.src_anchors = np.array([
+            [0.25 * fw, 0.45 * fh],
+            [0.75 * fw, 0.45 * fh],
+            [0.75 * fw, 0.85 * fh],
+            [0.25 * fw, 0.85 * fh],
+        ], dtype=np.float32)
+
+    def track_step(self, gray: np.ndarray) -> Optional[np.ndarray]:
+        """Propaga H_ema un frame usando flujo óptico sobre la máscara de cancha."""
+        if self.prev_gray is None or self.h_ema is None:
+            self.prev_gray = gray
+            return self.h_ema
+
+        mask = np.zeros((self.fh, self.fw), dtype=np.uint8)
+        corners = np.array([
+            [0.0, 0.0],
+            [float(CONFIG.length), 0.0],
+            [float(CONFIG.length), float(CONFIG.width)],
+            [0.0, float(CONFIG.width)],
+        ], dtype=np.float64)
+        c_xy, c_ok = project_h(corners, self.h_ema)
+        if np.all(c_ok):
+            cv2.fillConvexPoly(mask, np.round(c_xy).astype(np.int32), 255)
+        else:
+            mask[:, int(0.15 * self.fh):] = 255
+
+        self.last_lk_inliers = 0
+        p0 = cv2.goodFeaturesToTrack(
+            self.prev_gray, maxCorners=120, qualityLevel=0.01, minDistance=25, mask=mask
+        )
+        if p0 is not None and len(p0) >= 8:
+            p1, st1, _ = cv2.calcOpticalFlowPyrLK(
+                self.prev_gray, gray, p0, None, winSize=(21, 21), maxLevel=3
+            )
+            p0_back, st2, _ = cv2.calcOpticalFlowPyrLK(
+                gray, self.prev_gray, p1, None, winSize=(21, 21), maxLevel=3
+            )
+            fb_err = np.linalg.norm((p0 - p0_back).reshape(-1, 2), axis=1)
+            ok = (st1.ravel() == 1) & (st2.ravel() == 1) & (fb_err < 1.5)
+            if ok.sum() >= 6:
+                delta_h, inl = cv2.findHomography(
+                    p0[ok].reshape(-1, 2), p1[ok].reshape(-1, 2), cv2.RANSAC, 2.5
+                )
+                if delta_h is not None and inl is not None and inl.sum() >= 6:
+                    disp = np.linalg.norm(
+                        cv2.perspectiveTransform(self.src_anchors.reshape(-1, 1, 2), delta_h).reshape(-1, 2)
+                        - self.src_anchors,
+                        axis=1,
+                    ).max()
+                    if disp < 45.0:
+                        self.h_ema = delta_h @ self.h_ema
+                        self.h_ema /= self.h_ema[2, 2]
+                        self.last_lk_inliers = int(inl.sum())
+
+        self.prev_gray = gray
+        self.frames_since_yolo += 1
+        return self.h_ema
+
+    def update_ema(self, h_meas: np.ndarray, n_inliers: int, n_primary: int) -> Tuple[np.ndarray, bool]:
+        """Actualiza H_ema mezclando las 4 anclas internas con alpha adaptativo."""
+        self.frames_since_yolo = 0
+        self.consecutive_yolo_misses = 0
+        if self.h_ema is None:
+            self.h_ema = h_meas / h_meas[2, 2]
+            return self.h_ema, True
+
+        try:
+            h_corr = h_meas @ np.linalg.inv(self.h_ema)
+        except np.linalg.LinAlgError:
+            self.h_ema = h_meas / h_meas[2, 2]
+            return self.h_ema, True
+
+        dst_anchors = cv2.perspectiveTransform(self.src_anchors.reshape(-1, 1, 2), h_corr).reshape(-1, 2)
+        shift = float(np.median(np.linalg.norm(dst_anchors - self.src_anchors, axis=1)))
+
+        is_reset = (shift > 140.0) or (self.last_lk_inliers < 12)
+        if is_reset:
+            alpha = 1.0
+        else:
+            alpha_base = 0.20 if n_inliers <= 4 else (0.32 if n_primary <= 4 else 0.40)
+            alpha = float(np.clip(alpha_base * (0.7 + 0.03 * shift), 0.18, self.max_ema_alpha))
+
+        blended = ((1.0 - alpha) * self.src_anchors + alpha * dst_anchors).astype(np.float32)
+        h_step = cv2.getPerspectiveTransform(self.src_anchors, blended)
+        self.h_ema = h_step @ self.h_ema
+        self.h_ema /= self.h_ema[2, 2]
+        return self.h_ema, is_reset
+
+
+# ---------------------------------------------------------------------
+# Compatibilidad con combined/pipeline.py (--task all)
+# ---------------------------------------------------------------------
 @dataclass
 class _KptTrackState:
     x_px: float
@@ -24,30 +131,24 @@ class _KptTrackState:
 
 
 def _bidirectional_ema_1d(values: np.ndarray, alpha: float) -> np.ndarray:
-    """EMA de doble pasado (forward + backward) para suavizado sin desfase (zero-phase)."""
     n = len(values)
     if n <= 1:
         return values.copy()
-
     fwd = np.empty_like(values, dtype=np.float64)
     fwd[0] = values[0]
     for i in range(1, n):
         fwd[i] = alpha * values[i] + (1.0 - alpha) * fwd[i - 1]
-
     bwd = np.empty_like(values, dtype=np.float64)
     bwd[-1] = fwd[-1]
     for i in range(n - 2, -1, -1):
         bwd[i] = alpha * fwd[i] + (1.0 - alpha) * bwd[i + 1]
-
     return bwd
 
 
 def _bidirectional_ema_matrices(matrices: list[np.ndarray | None], alpha: float) -> list[np.ndarray | None]:
-    """Aplica EMA de doble pasado sobre matrices 3x3 normalizadas en tramos continuos."""
     n = len(matrices)
     if n == 0:
         return []
-
     out: list[np.ndarray | None] = [None] * n
     i = 0
     while i < n:
@@ -57,7 +158,6 @@ def _bidirectional_ema_matrices(matrices: list[np.ndarray | None], alpha: float)
         j = i
         while j < n and matrices[j] is not None:
             j += 1
-
         seg = [m / (m[2, 2] if abs(m[2, 2]) > 1e-8 else 1.0) for m in matrices[i:j]]
         m_len = len(seg)
         if m_len == 1:
@@ -68,13 +168,11 @@ def _bidirectional_ema_matrices(matrices: list[np.ndarray | None], alpha: float)
                 blended = alpha * seg[k] + (1.0 - alpha) * fwd[-1]
                 blended /= blended[2, 2] if abs(blended[2, 2]) > 1e-8 else 1.0
                 fwd.append(blended)
-
             bwd: list[np.ndarray] = [fwd[-1]] * m_len
             for k in range(m_len - 2, -1, -1):
                 blended = alpha * fwd[k] + (1.0 - alpha) * bwd[k + 1]
                 blended /= blended[2, 2] if abs(blended[2, 2]) > 1e-8 else 1.0
                 bwd[k] = blended
-
             for k in range(m_len):
                 out[i + k] = bwd[k].astype(np.float32)
         i = j
@@ -82,7 +180,7 @@ def _bidirectional_ema_matrices(matrices: list[np.ndarray | None], alpha: float)
 
 
 class HomographyStabilizer:
-    """Filtra saltos/derivas por keypoint en pasada 1 y aplica EMA doble pasado en pasada 2."""
+    """Estabilizador usado por combined/pipeline.py (--task all)."""
 
     def __init__(
         self,
@@ -109,20 +207,17 @@ class HomographyStabilizer:
         self.max_h_center_jump_m = max_h_center_jump_m
         self.scene_cut_diff_thresh = scene_cut_diff_thresh
         self.frame_stride = max(1, frame_stride)
-
         self._tracks: dict[int, _KptTrackState] = {}
         self._prev_gray_small: np.ndarray | None = None
         self._smooth_h: np.ndarray | None = None
         self._last_h_frame: int | None = None
 
     def reset(self) -> None:
-        """Reinicia el estado temporal tras un corte de cámara."""
         self._tracks.clear()
         self._smooth_h = None
         self._last_h_frame = None
 
     def detect_scene_cut(self, frame: np.ndarray) -> bool:
-        """Detecta cortes bruscos de cámara comparando luminancia reducida entre frames."""
         small = cv2.resize(frame, (160, 90), interpolation=cv2.INTER_AREA)
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
         is_cut = False
@@ -140,17 +235,14 @@ class HomographyStabilizer:
         raw_records: list[dict[str, Any]],
         specs_by_idx: dict[int, Any],
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """Pasada 1: usa RANSAC por frame para validar geometría y filtra saltos individuales."""
         if not raw_records:
             return [], []
-
         for rec in raw_records:
             rec["raw_x_px"] = float(rec["det_x_px"])
             rec["raw_y_px"] = float(rec["det_y_px"])
             rec["is_outlier"] = False
             rec["source"] = "detected"
 
-        # 1. Consenso geométrico del propio frame con RANSAC (evita bloqueo por H obsoleta)
         inlier_flags: list[bool] = [True] * len(raw_records)
         if len(raw_records) >= 4:
             src_all = np.array([[r["raw_x_px"], r["raw_y_px"]] for r in raw_records], dtype=np.float32)
@@ -163,13 +255,11 @@ class HomographyStabilizer:
 
         active_records: list[dict[str, Any]] = []
         outlier_records: list[dict[str, Any]] = []
-
         for rec, is_geom_ok in zip(raw_records, inlier_flags):
             kpt_id = int(rec["keypoint_idx"])
             raw_x = rec["raw_x_px"]
             raw_y = rec["raw_y_px"]
             conf = float(rec["confidence"])
-
             if not is_geom_ok:
                 rec["is_outlier"] = True
                 rec["source"] = "rejected_geom"
@@ -185,13 +275,11 @@ class HomographyStabilizer:
                     pred_y = prev.y_px + prev.vy_px * min(dt, 2 * self.frame_stride)
                     jump = float(np.hypot(raw_x - pred_x, raw_y - pred_y))
                     allowed_jump = self.max_jump_px * (1.0 + 0.5 * max(0.0, step_dt - 1.0))
-                    # Solo rechazar por salto si quedan >= 4 keypoints válidos o si es un salto extremo
                     if jump > allowed_jump and len(raw_records) > 4:
                         rec["is_outlier"] = True
                         rec["source"] = "rejected_jump"
                         outlier_records.append(rec)
                         continue
-
                     speed = float(np.hypot(raw_x - prev.x_px, raw_y - prev.y_px)) / dt
                     ratio = min(1.0, speed / max(1e-3, self.speed_ref_px))
                     alpha = self.ema_alpha_min + ratio * (self.ema_alpha_max - self.ema_alpha_min)
@@ -206,18 +294,12 @@ class HomographyStabilizer:
                 smooth_x, smooth_y, vx, vy, hits = raw_x, raw_y, 0.0, 0.0, 1
 
             self._tracks[kpt_id] = _KptTrackState(
-                x_px=smooth_x,
-                y_px=smooth_y,
-                vx_px=vx,
-                vy_px=vy,
-                last_frame=frame_idx,
-                consecutive_hits=hits,
-                last_conf=conf,
+                x_px=smooth_x, y_px=smooth_y, vx_px=vx, vy_px=vy,
+                last_frame=frame_idx, consecutive_hits=hits, last_conf=conf,
             )
             rec["det_x_px"] = smooth_x
             rec["det_y_px"] = smooth_y
             active_records.append(rec)
-
         return active_records, outlier_records
 
     def stabilize_homography(
@@ -226,13 +308,11 @@ class HomographyStabilizer:
         candidate_h: np.ndarray | None,
         frame_shape: tuple[int, int],
     ) -> np.ndarray | None:
-        """Actualiza referencia causal de H."""
         if candidate_h is None:
             if self._smooth_h is not None and self._last_h_frame is not None:
                 if frame_idx - self._last_h_frame <= max(self.max_hold_frames, 2 * self.frame_stride):
                     return self._smooth_h.copy()
             return None
-
         cand_norm = candidate_h / (candidate_h[2, 2] if abs(candidate_h[2, 2]) > 1e-8 else 1.0)
         if self._smooth_h is not None and self._last_h_frame is not None and (frame_idx - self._last_h_frame) <= max(5, 2 * self.frame_stride):
             blended = self.h_ema_alpha * cand_norm + (1.0 - self.h_ema_alpha) * self._smooth_h
@@ -240,7 +320,6 @@ class HomographyStabilizer:
             self._smooth_h = blended
         else:
             self._smooth_h = cand_norm
-
         self._last_h_frame = frame_idx
         return self._smooth_h.copy()
 
@@ -250,11 +329,9 @@ class HomographyStabilizer:
         specs_by_idx: dict[int, Any],
         ransac_thresh_m: float = 2.0,
     ) -> None:
-        """Pasada 2: interpola micro-gaps y aplica EMA bidireccional (forward+backward) sin desfase."""
         n = len(frames_data)
         if n == 0:
             return
-
         segments: list[tuple[int, int]] = []
         seg_start = 0
         for i, fd in enumerate(frames_data):
@@ -264,8 +341,6 @@ class HomographyStabilizer:
         segments.append((seg_start, n))
 
         for s_idx, e_idx in segments:
-            self._smooth_segment_keypoints(frames_data, s_idx, e_idx, specs_by_idx)
-
             cand_hs: list[np.ndarray | None] = []
             for i in range(s_idx, e_idx):
                 active = frames_data[i]["active_records"]
@@ -297,76 +372,3 @@ class HomographyStabilizer:
                         if reproj_px is not None:
                             r["real_x_px"] = float(reproj_px[i_r, 0])
                             r["real_y_px"] = float(reproj_px[i_r, 1])
-
-    def _smooth_segment_keypoints(
-        self,
-        frames_data: list[dict[str, Any]],
-        s_idx: int,
-        e_idx: int,
-        specs_by_idx: dict[int, Any],
-    ) -> None:
-        """Interpola micro-gaps bidireccionalmente y aplica EMA doble pasado por keypoint."""
-        by_kpt: dict[int, list[tuple[int, dict[str, Any]]]] = {}
-        for i in range(s_idx, e_idx):
-            for rec in frames_data[i]["active_records"]:
-                by_kpt.setdefault(int(rec["keypoint_idx"]), []).append((i, rec))
-
-        for kpt_id, obs_list in by_kpt.items():
-            spec = specs_by_idx.get(kpt_id)
-            if spec is None:
-                continue
-
-            interp_positions: list[tuple[int, dict[str, Any]]] = []
-            for idx_obs, (pos_i, rec_i) in enumerate(obs_list):
-                interp_positions.append((pos_i, rec_i))
-                if idx_obs + 1 < len(obs_list):
-                    next_i, rec_next = obs_list[idx_obs + 1]
-                    gap = next_i - pos_i - 1
-                    if 1 <= gap <= self.max_hold_frames:
-                        for g in range(1, gap + 1):
-                            t = g / (gap + 1)
-                            ix = (1.0 - t) * rec_i["raw_x_px"] + t * rec_next["raw_x_px"]
-                            iy = (1.0 - t) * rec_i["raw_y_px"] + t * rec_next["raw_y_px"]
-                            ic = (1.0 - t) * rec_i["confidence"] + t * rec_next["confidence"]
-                            held_rec = {
-                                "keypoint_idx": spec.model_idx,
-                                "roboflow_id": spec.roboflow_id,
-                                "keypoint_name": spec.name,
-                                "confidence": float(ic),
-                                "det_x_px": float(ix),
-                                "det_y_px": float(iy),
-                                "raw_x_px": float(ix),
-                                "raw_y_px": float(iy),
-                                "real_x_m": spec.x_m,
-                                "real_y_m": spec.y_m,
-                                "proj_x_m": None,
-                                "proj_y_m": None,
-                                "real_x_px": None,
-                                "real_y_px": None,
-                                "dist_m": None,
-                                "is_inlier": False,
-                                "is_outlier": False,
-                                "color_bgr": spec.color_bgr,
-                                "source": "interp_double_pass",
-                            }
-                            frames_data[pos_i + g]["active_records"].append(held_rec)
-                            interp_positions.append((pos_i + g, held_rec))
-
-            k_len = len(interp_positions)
-            sub_start = 0
-            while sub_start < k_len:
-                sub_end = sub_start + 1
-                while sub_end < k_len and interp_positions[sub_end][0] == interp_positions[sub_end - 1][0] + 1:
-                    sub_end += 1
-
-                xs = np.array([interp_positions[p][1]["raw_x_px"] for p in range(sub_start, sub_end)], dtype=np.float64)
-                ys = np.array([interp_positions[p][1]["raw_y_px"] for p in range(sub_start, sub_end)], dtype=np.float64)
-                xs_smooth = _bidirectional_ema_1d(xs, alpha=self.kpt_ema_alpha)
-                ys_smooth = _bidirectional_ema_1d(ys, alpha=self.kpt_ema_alpha)
-
-                for offset, p in enumerate(range(sub_start, sub_end)):
-                    rec = interp_positions[p][1]
-                    rec["det_x_px"] = float(xs_smooth[offset])
-                    rec["det_y_px"] = float(ys_smooth[offset])
-
-                sub_start = sub_end
