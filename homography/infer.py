@@ -18,7 +18,7 @@ from homography.pitch_config import CONFIG, KEYPOINT_DICT, MODEL_KEYPOINT_LABELS
 from homography.stabilizer import OpticalFlowEMAStabilizer
 from homography.visualizer import PitchPanelRenderer, annotate_video_frame
 
-SECONDARY_KPT_IDS = {"16", "17"}
+SECONDARY_KPT_IDS: set[str] = set()
 
 
 def infer_model_format(model_path: str, explicit_format: Optional[str] = None) -> str:
@@ -284,6 +284,13 @@ def run_homography_inference(cfg: dict[str, Any]) -> dict[str, Any]:
                         confs = conf_all[det_idx]
                         labels = [MODEL_KEYPOINT_LABELS[i] for i in det_idx]
 
+                        use_gate = (
+                            stabilizer.h_ema is not None
+                            and stabilizer.frames_since_yolo <= 60
+                            and stabilizer.consecutive_yolo_misses < (
+                                10 if stabilizer.last_lk_inliers >= stabilizer.min_lk_inliers else 3
+                            )
+                        )
                         h_meas, used_mask, n_prim, reasons = solve_homography_two_pass(
                             labels=labels,
                             frame_pts=frame_pts,
@@ -291,7 +298,7 @@ def run_homography_inference(cfg: dict[str, Any]) -> dict[str, Any]:
                             confs=confs,
                             fw=fw,
                             fh=fh,
-                            h_gate=stabilizer.h_ema,
+                            h_gate=stabilizer.h_ema if use_gate else None,
                             lk_inliers=stabilizer.last_lk_inliers,
                             border_margin_px=border_margin_px,
                             gating_radius_px=gating_radius_px,
@@ -299,10 +306,13 @@ def run_homography_inference(cfg: dict[str, Any]) -> dict[str, Any]:
                             pass2_primary_thresh_px=pass2_primary_thresh_px,
                             pass2_secondary_thresh_px=pass2_secondary_thresh_px,
                             secondary_ids=SECONDARY_KPT_IDS,
+                            min_lk_inliers=stabilizer.min_lk_inliers,
                         )
 
                         if h_meas is not None:
-                            h_ema, is_reset = stabilizer.update_ema(h_meas, int(used_mask.sum()), n_prim)
+                            h_ema, is_reset = stabilizer.update_ema(
+                                h_meas, int(used_mask.sum()), n_prim, used_frame_pts=frame_pts[used_mask]
+                            )
                             valid_homographies += 1
                             if is_reset:
                                 ema_resets += 1

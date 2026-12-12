@@ -37,6 +37,7 @@ class OpticalFlowEMAStabilizer:
         self.lk_sx = self.lk_w / float(max(fw, 1))
         self.lk_h = max(32, int(round(fh * self.lk_sx)))
         self.lk_sy = self.lk_h / float(max(fh, 1))
+        self.min_lk_inliers = max(8, int(round(12 * self.lk_sx)))
         self._s_full_to_lk = np.diag([self.lk_sx, self.lk_sy, 1.0]).astype(np.float64)
         self._s_lk_to_full = np.diag([1.0 / self.lk_sx, 1.0 / self.lk_sy, 1.0]).astype(np.float64)
 
@@ -68,7 +69,7 @@ class OpticalFlowEMAStabilizer:
         self.last_lk_inliers = 0
         min_dist = max(8, int(round(25 * self.lk_sx)))
         p0 = cv2.goodFeaturesToTrack(
-            self.prev_gray, maxCorners=100, qualityLevel=0.01, minDistance=min_dist, mask=mask
+            self.prev_gray, maxCorners=120, qualityLevel=0.01, minDistance=min_dist, mask=mask
         )
         if p0 is not None and len(p0) >= 8:
             p1, st1, _ = cv2.calcOpticalFlowPyrLK(
@@ -91,7 +92,7 @@ class OpticalFlowEMAStabilizer:
                         - self.src_anchors,
                         axis=1,
                     ).max()
-                    if disp < 45.0:
+                    if disp < 45.0 and abs(delta_h[2, 0]) < 1e-4 and abs(delta_h[2, 1]) < 1e-4:
                         self.h_ema = delta_h @ self.h_ema
                         self.h_ema /= self.h_ema[2, 2]
                         self.last_lk_inliers = int(inl.sum())
@@ -100,8 +101,14 @@ class OpticalFlowEMAStabilizer:
         self.frames_since_yolo += 1
         return self.h_ema
 
-    def update_ema(self, h_meas: np.ndarray, n_inliers: int, n_primary: int) -> Tuple[np.ndarray, bool]:
-        """Actualiza H_ema mezclando las 4 anclas internas con alpha adaptativo."""
+    def update_ema(
+        self,
+        h_meas: np.ndarray,
+        n_inliers: int,
+        n_primary: int,
+        used_frame_pts: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, bool]:
+        """Actualiza H_ema mezclando las 4 anclas internas con alpha adaptativo y soporte espacial."""
         self.frames_since_yolo = 0
         self.consecutive_yolo_misses = 0
         if self.h_ema is None:
@@ -117,14 +124,28 @@ class OpticalFlowEMAStabilizer:
         dst_anchors = cv2.perspectiveTransform(self.src_anchors.reshape(-1, 1, 2), h_corr).reshape(-1, 2)
         shift = float(np.median(np.linalg.norm(dst_anchors - self.src_anchors, axis=1)))
 
-        is_reset = (shift > 140.0) or (self.last_lk_inliers < 12)
+        is_reset = (shift > 140.0) or (self.last_lk_inliers < self.min_lk_inliers)
         if is_reset:
-            alpha = 1.0
+            alphas = np.ones((4, 1), dtype=np.float32)
         else:
             alpha_base = 0.20 if n_inliers <= 4 else (0.32 if n_primary <= 4 else 0.40)
             alpha = float(np.clip(alpha_base * (0.7 + 0.03 * shift), 0.18, self.max_ema_alpha))
+            if used_frame_pts is not None and len(used_frame_pts) > 0:
+                min_x = float(used_frame_pts[:, 0].min())
+                max_x = float(used_frame_pts[:, 0].max())
+                per_anchor = []
+                for ax, _ in self.src_anchors:
+                    dist_out = max(0.0, min_x - float(ax), float(ax) - max_x)
+                    if dist_out <= 0.10 * self.fw:
+                        per_anchor.append(alpha)
+                    else:
+                        support = max(0.08, 1.0 - (dist_out - 0.10 * self.fw) / (0.18 * self.fw))
+                        per_anchor.append(alpha * support)
+                alphas = np.asarray(per_anchor, dtype=np.float32)[:, None]
+            else:
+                alphas = np.full((4, 1), alpha, dtype=np.float32)
 
-        blended = ((1.0 - alpha) * self.src_anchors + alpha * dst_anchors).astype(np.float32)
+        blended = ((1.0 - alphas) * self.src_anchors + alphas * dst_anchors).astype(np.float32)
         h_step = cv2.getPerspectiveTransform(self.src_anchors, blended)
         self.h_ema = h_step @ self.h_ema
         self.h_ema /= self.h_ema[2, 2]

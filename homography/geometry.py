@@ -365,6 +365,7 @@ def solve_homography_two_pass(
     pass2_primary_thresh_px: float = 10.0,
     pass2_secondary_thresh_px: float = 6.0,
     secondary_ids: set[str] | None = None,
+    min_lk_inliers: int = 12,
 ) -> Tuple[Optional[np.ndarray], np.ndarray, int, List[str]]:
     """Pre-filtro de borde + Doble Pasada con gating y auto-rescate controlado."""
     sec_ids = secondary_ids if secondary_ids is not None else set()
@@ -410,7 +411,7 @@ def solve_homography_two_pass(
     )
 
     if h_free is not None:
-        is_cut = (h_gate is None) or (lk_inliers < 12)
+        is_cut = (h_gate is None) or (lk_inliers < min_lk_inliers)
         strong_recovery = (n_prim_free >= 5) and (n_prim_free >= n_prim_gated + 2)
         if is_cut or strong_recovery:
             reasons_free = [reasons[i] if not clean_mask[i] else topo_free.get(i, "ok") for i in range(n)]
