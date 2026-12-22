@@ -17,8 +17,8 @@ def run_ball_inference(cfg: dict[str, Any]) -> dict[str, Any]:
     ball_cfg = cfg.get("ball", {})
 
     ball_class_id = int(ball_cfg.get("class_id", 0))
-    imgsz = int(inf_cfg.get("imgsz", 1280))
-    conf_thresh = float(inf_cfg.get("conf", 0.25))
+    imgsz = int(ball_cfg.get("imgsz", inf_cfg.get("imgsz", 1280)))
+    conf_thresh = float(ball_cfg.get("conf", inf_cfg.get("conf", 0.25)))
     max_frames = inf_cfg.get("max_frames")
     stride = int(inf_cfg.get("frame_stride", 1))
     write_video = bool(inf_cfg.get("write_raw_video", False))

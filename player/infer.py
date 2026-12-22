@@ -18,7 +18,7 @@ def run_player_inference(cfg: dict[str, Any]) -> dict[str, Any]:
 
     classes = player_cfg.get("classes")
     exclude_classes = {int(c) for c in player_cfg.get("exclude_classes", [])}
-    imgsz = int(inf_cfg.get("imgsz", 1280))
+    imgsz = int(player_cfg.get("imgsz", inf_cfg.get("imgsz", 1280)))
     conf_thresh = float(player_cfg.get("conf", inf_cfg.get("conf", 0.25)))
     max_frames = inf_cfg.get("max_frames")
     stride = int(inf_cfg.get("frame_stride", 1))

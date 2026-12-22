@@ -24,6 +24,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--frame-stride", "--stride", dest="frame_stride", type=int, default=None, help="Procesar cada N frames (1 = todos)")
     parser.add_argument("--device", default=None, help="Sobreescribe device (ej. 0, cpu, intel:gpu)")
     parser.add_argument("--format", choices=["auto", "pt", "engine", "openvino"], default=None, help="Formato de modelo (.pt, .engine, openvino)")
+    parser.add_argument("--homo-method", choices=["ransac", "ptz"], default=None, help="Método de homografía ('ptz' o 'ransac')")
+    parser.add_argument("--compare-homography", action="store_true", help="Compara RANSAC legacy vs PTZ estabilizado")
+    parser.add_argument("--no-line-refinement", action="store_true", help="Desactiva refinamiento por líneas blancas en PTZ")
     return parser.parse_args()
 
 
@@ -42,6 +45,14 @@ def main() -> None:
         player_model_override=args.player_model,
         homography_model_override=args.homography_model,
     )
+    homo_section = cfg.setdefault("homography", {})
+    if args.homo_method is not None:
+        homo_section["method"] = args.homo_method
+    if args.compare_homography:
+        homo_section.setdefault("debug", {})["compare_with_legacy"] = True
+        homo_section.setdefault("debug", {})["export_comparison_video"] = True
+    if args.no_line_refinement:
+        homo_section.setdefault("line_refinement", {})["enabled"] = False
 
     print(f"=== Ejecutando task='{args.task}' | profile='{cfg.get('name')}' | device='{cfg.get('device')}' ===")
     print(f"Video: {cfg['video']}")
@@ -67,6 +78,8 @@ def main() -> None:
             cfg["model_format"] = infer_model_format(str(cfg["model"]))
         metrics = run_homography_inference(cfg)
     else:
+        if args.format is not None:
+            cfg["model_format"] = None if args.format == "auto" else args.format
         metrics = run_combined_2d_pipeline(cfg)
 
     metrics["task"] = args.task
@@ -74,7 +87,7 @@ def main() -> None:
     metrics["model_format"] = cfg.get("model_format")
     metrics["device"] = cfg.get("device")
     metrics["video"] = cfg["video"]
-    metrics["model"] = cfg["model"]
+    metrics["model"] = cfg["model"] if cfg["model"] is not None else cfg.get("models")
 
     metrics_path = Path(cfg["task_output_dir"]) / "metrics.json"
     with open(metrics_path, mode="w", encoding="utf-8") as f:

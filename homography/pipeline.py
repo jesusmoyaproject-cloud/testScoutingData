@@ -37,6 +37,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-video", action="store_true", help="Desactiva la escritura del video lado a lado")
     parser.add_argument("--video-height", type=int, default=None, help="Altura máxima del video de salida (default: 720, -1 = nativo)")
     parser.add_argument("--log-interval", type=int, default=None, help="Intervalo de logs en frames")
+    parser.add_argument("--homo-method", choices=["ransac", "ptz"], default=None, help="Método de homografía ('ptz' o 'ransac')")
+    parser.add_argument("--compare-homography", action="store_true", help="Compara RANSAC legacy vs PTZ estabilizado")
+    parser.add_argument("--no-line-refinement", action="store_true", help="Desactiva el refinamiento por líneas blancas")
     return parser.parse_args()
 
 
@@ -95,6 +98,13 @@ def _build_standalone_config(args: argparse.Namespace) -> dict[str, Any]:
         homo["write_video"] = False
     if args.video_height is not None:
         homo["max_video_height"] = args.video_height
+    if args.homo_method is not None:
+        homo["method"] = args.homo_method
+    if args.compare_homography:
+        homo.setdefault("debug", {})["compare_with_legacy"] = True
+        homo.setdefault("debug", {})["export_comparison_video"] = True
+    if args.no_line_refinement:
+        homo.setdefault("line_refinement", {})["enabled"] = False
     if args.format != "auto":
         cfg["model_format"] = args.format
     elif args.model:

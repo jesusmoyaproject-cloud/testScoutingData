@@ -1,11 +1,12 @@
 """Pipeline de inferencia de homografía: Doble Pasada + Flujo Óptico LK + EMA."""
 
 import csv
+import json
 import queue
 import threading
 import time
 from pathlib import Path
-from typing import Any, List, Optional, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 import supervision as sv
@@ -13,8 +14,11 @@ import torch
 from ultralytics import YOLO
 
 from common.video_reader import ThreadedOpenCVReader
+from homography.config import HomographyConfig
+from homography.diagnostics import evaluate_homography_sequence, export_comparison_video
 from homography.geometry import ViewTransformer, project_h, solve_homography_two_pass
 from homography.pitch_config import CONFIG, KEYPOINT_DICT, MODEL_KEYPOINT_LABELS, MODEL_VERTICES
+from homography.ptz_pipeline import FrameKeypointDetections, solve_ptz_homography_sequence
 from homography.stabilizer import OpticalFlowEMAStabilizer
 from homography.visualizer import PitchPanelRenderer, annotate_video_frame
 
@@ -149,8 +153,327 @@ def _safe_median_p95_max(values: List[float]) -> Tuple[Optional[float], Optional
     return float(np.median(arr)), float(np.percentile(arr, 95)), float(np.max(arr))
 
 
+def _run_legacy_on_collected(
+    frames_bgr: Sequence[np.ndarray],
+    detections_by_frame: Sequence[Optional[FrameKeypointDetections]],
+    h_cfg: HomographyConfig,
+    fw: int,
+    fh: int,
+) -> List[Optional[np.ndarray]]:
+    """Ejecuta el pipeline legacy (RANSAC libre + LK + EMA) sobre detecciones ya recolectadas."""
+    stabilizer = OpticalFlowEMAStabilizer(fw=fw, fh=fh, max_ema_alpha=h_cfg.max_ema_alpha)
+    out_h: List[Optional[np.ndarray]] = []
+    for frame, det in zip(frames_bgr, detections_by_frame):
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        stabilizer.track_step(gray)
+        if det is not None:
+            if len(det.frame_pts) > 0:
+                use_gate = (
+                    stabilizer.h_ema is not None
+                    and stabilizer.frames_since_yolo <= 60
+                    and stabilizer.consecutive_yolo_misses < (
+                        10 if stabilizer.last_lk_inliers >= stabilizer.min_lk_inliers else 3
+                    )
+                )
+                h_meas, used_mask, n_prim, _ = solve_homography_two_pass(
+                    labels=det.labels,
+                    frame_pts=det.frame_pts,
+                    pitch_pts=det.pitch_pts,
+                    confs=det.confs,
+                    fw=fw,
+                    fh=fh,
+                    h_gate=stabilizer.h_ema if use_gate else None,
+                    lk_inliers=stabilizer.last_lk_inliers,
+                    border_margin_px=h_cfg.border_margin_px,
+                    gating_radius_px=h_cfg.gating_radius_px,
+                    ransac_thresh_px=h_cfg.ransac_thresh_px,
+                    pass2_primary_thresh_px=h_cfg.pass2_primary_thresh_px,
+                    pass2_secondary_thresh_px=h_cfg.pass2_secondary_thresh_px,
+                    secondary_ids=SECONDARY_KPT_IDS,
+                    min_lk_inliers=stabilizer.min_lk_inliers,
+                )
+                if h_meas is not None:
+                    stabilizer.update_ema(h_meas, int(used_mask.sum()), n_prim, used_frame_pts=det.frame_pts[used_mask])
+                else:
+                    stabilizer.consecutive_yolo_misses += 1
+                    if stabilizer.consecutive_yolo_misses > h_cfg.max_consecutive_misses:
+                        stabilizer.h_ema = None
+            else:
+                stabilizer.consecutive_yolo_misses += 1
+                if stabilizer.consecutive_yolo_misses > h_cfg.max_consecutive_misses:
+                    stabilizer.h_ema = None
+        out_h.append(stabilizer.h_ema.copy() if stabilizer.h_ema is not None else None)
+    return out_h
+
+
+def _run_homography_ptz_offline(cfg: dict[str, Any], h_cfg: HomographyConfig) -> dict[str, Any]:
+    """Ejecuta el pipeline offline estabilizado PTZ (y comparación opcional con RANSAC)."""
+    video_path = str(cfg["video"])
+    model_path = str(cfg["model"])
+    model_format = infer_model_format(model_path, cfg.get("model_format"))
+    device = resolve_execution_device(cfg.get("device", 0), model_format)
+
+    out_dir = Path(cfg["task_output_dir"])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    videos_dir = Path(cfg.get("videos_output_dir", out_dir))
+    videos_dir.mkdir(parents=True, exist_ok=True)
+
+    inf_cfg = cfg.get("inference", {})
+    max_frames = inf_cfg.get("max_frames")
+    if max_frames is not None and int(max_frames) < 0:
+        max_frames = None
+    log_interval = max(1, int(inf_cfg.get("log_interval", 20)))
+
+    profile_name = cfg.get("name", model_format)
+    csv_metrics_path = out_dir / "keypoints_metrics.csv"
+    csv_corrected_path = out_dir / "keypoints_pasada2_corregidos.csv"
+    video_output_path = videos_dir / f"homography_{profile_name}.mp4"
+
+    print(
+        f"[HOMOGRAPHY][PTZ] Modelo={model_path} ({model_format}) | Device={device} | "
+        f"YOLO cada {h_cfg.yolo_stride} frames | line_refinement={h_cfg.line_refinement.enabled} | "
+        f"smoother={h_cfg.temporal.smoother}"
+    )
+
+    model = YOLO(model_path, task="pose")
+    video_info = sv.VideoInfo.from_video_path(video_path)
+    fw, fh = video_info.width, video_info.height
+
+    frames_bgr: List[np.ndarray] = []
+    detections_by_frame: List[Optional[FrameKeypointDetections]] = []
+    yolo_eval_frames = 0
+    start_time = time.perf_counter()
+
+    with ThreadedOpenCVReader(video_path, max_frames=max_frames, stride=1) as reader:
+        for frame_idx, frame in reader:
+            frames_bgr.append(frame)
+            if frame_idx % h_cfg.yolo_stride == 0:
+                yolo_eval_frames += 1
+                result = model(
+                    frame,
+                    imgsz=h_cfg.imgsz,
+                    conf=h_cfg.conf,
+                    device=device,
+                    verbose=False,
+                )[0]
+                xy_all, conf_all = _extract_first_keypoints(result, len(MODEL_VERTICES))
+                mask = conf_all > h_cfg.kpt_conf if len(xy_all) > 0 else np.zeros((0,), dtype=bool)
+                if mask.any():
+                    det_idx = np.flatnonzero(mask)
+                    detections_by_frame.append(
+                        FrameKeypointDetections(
+                            pitch_pts=MODEL_VERTICES[det_idx],
+                            frame_pts=xy_all[det_idx],
+                            confs=conf_all[det_idx],
+                            labels=[MODEL_KEYPOINT_LABELS[i] for i in det_idx],
+                        )
+                    )
+                else:
+                    detections_by_frame.append(
+                        FrameKeypointDetections(
+                            pitch_pts=np.empty((0, 2), dtype=np.float32),
+                            frame_pts=np.empty((0, 2), dtype=np.float32),
+                            confs=np.empty((0,), dtype=np.float32),
+                            labels=[],
+                        )
+                    )
+            else:
+                detections_by_frame.append(None)
+
+            if len(frames_bgr) % log_interval == 0:
+                print(f"[HOMOGRAPHY][PTZ] Lectura/YOLO frame {len(frames_bgr)}...", flush=True)
+
+    ptz_res = solve_ptz_homography_sequence(
+        frames_bgr=frames_bgr,
+        detections_by_frame=detections_by_frame,
+        cfg=h_cfg,
+    )
+
+    h_final_list = ptz_res.h_matrices
+    comparison_summary: Optional[dict[str, Any]] = None
+    comparison_video_path: Optional[str] = None
+
+    if h_cfg.debug.compare_with_legacy:
+        h_legacy_list = _run_legacy_on_collected(frames_bgr, detections_by_frame, h_cfg, fw, fh)
+        p_seq = [d.pitch_pts if d is not None and len(d.pitch_pts) > 0 else None for d in detections_by_frame]
+        f_seq = [d.frame_pts if d is not None and len(d.frame_pts) > 0 else None for d in detections_by_frame]
+        legacy_eval = evaluate_homography_sequence(h_legacy_list, p_seq, f_seq, fw, fh)
+        ptz_eval = evaluate_homography_sequence(h_final_list, p_seq, f_seq, fw, fh, ptz_params=ptz_res.smooth_ptz_params)
+        comparison_summary = {"ransac_legacy": legacy_eval, "ptz_stabilized": ptz_eval}
+        comp_path = out_dir / "comparison_metrics.json"
+        comp_path.write_text(json.dumps(comparison_summary, indent=2, ensure_ascii=False), encoding="utf-8")
+        if h_cfg.debug.export_comparison_video:
+            comparison_video_path = export_comparison_video(
+                frames_bgr=frames_bgr,
+                h_legacy=h_legacy_list,
+                h_ptz=h_final_list,
+                output_path=videos_dir / f"homography_comparison_{profile_name}.mp4",
+                fps=float(video_info.fps or 30),
+                max_height=min(540, h_cfg.max_video_height) if h_cfg.max_video_height > 0 else 540,
+            )
+
+    # Exportar CSVs estándar y video lado a lado
+    out_h = min(fh, h_cfg.max_video_height) if h_cfg.max_video_height > 0 else fh
+    out_rw = int(round(fw * (out_h / float(fh)))) if out_h != fh else fw
+    canvas_w = int(CONFIG.length * 0.1) + 100
+    canvas_h = int(CONFIG.width * 0.1) + 100
+    out_panel_w = int(round(out_h * canvas_w / canvas_h))
+    panel_size = (out_panel_w, out_h)
+    all_vertices = np.array(CONFIG.vertices, dtype=np.float32)
+
+    panel_renderer = PitchPanelRenderer(panel_size=panel_size, all_vertices=all_vertices) if h_cfg.write_video else None
+    sink = (
+        ThreadedVideoWriter(
+            str(video_output_path),
+            fps=float(video_info.fps or 30),
+            size=(out_panel_w + out_rw, out_h),
+        )
+        if h_cfg.write_video
+        else None
+    )
+
+    valid_homographies = 0
+    all_dist_m: List[float] = []
+    last_yolo_frame: Optional[int] = None
+
+    try:
+        with (
+            open(csv_metrics_path, mode="w", newline="", encoding="utf-8") as f_metrics,
+            open(csv_corrected_path, mode="w", newline="", encoding="utf-8") as f_corr,
+        ):
+            w_metrics = csv.writer(f_metrics)
+            w_metrics.writerow([
+                "frame", "kpt_id", "det_px_x", "det_px_y", "proj_px_x", "proj_px_y",
+                "kpt_conf", "real_m_x", "real_m_y", "est_m_x", "est_m_y", "dist_m",
+            ])
+            w_corr = csv.writer(f_corr)
+            w_corr.writerow([
+                "frame", "kpt_id", "estado", "motivo", "usado_h", "kpt_conf",
+                "det_px_x", "det_px_y", "ema_px_x", "ema_px_y", "diff_px",
+                "real_m_x", "real_m_y", "ema_m_x", "ema_m_y", "dist_ema_m",
+                "n_inliers_h", "ema_reset",
+            ])
+
+            for frame_idx, (frame, det, h_mat) in enumerate(zip(frames_bgr, detections_by_frame, h_final_list)):
+                if det is not None:
+                    last_yolo_frame = frame_idx
+
+                pitch_to_frame: Optional[ViewTransformer] = None
+                frame_to_pitch: Optional[ViewTransformer] = None
+                if h_mat is not None:
+                    try:
+                        pitch_to_frame = ViewTransformer.from_matrix(h_mat)
+                        frame_to_pitch = pitch_to_frame.inverse()
+                        valid_homographies += 1
+                    except np.linalg.LinAlgError:
+                        pitch_to_frame = None
+                        frame_to_pitch = None
+
+                if det is not None and len(det.frame_pts) > 0 and pitch_to_frame is not None and frame_to_pitch is not None:
+                    proj_px = pitch_to_frame.transform_points(det.pitch_pts)
+                    est_cm = frame_to_pitch.transform_points(det.frame_pts)
+                    n_kpts = len(det.labels)
+                    for i, kpt_id in enumerate(det.labels):
+                        rx_m, ry_m = det.pitch_pts[i, 0] / 100.0, det.pitch_pts[i, 1] / 100.0
+                        ex_m, ey_m = est_cm[i, 0] / 100.0, est_cm[i, 1] / 100.0
+                        dist_m = float(np.hypot(rx_m - ex_m, ry_m - ey_m))
+                        diff_px = float(np.hypot(det.frame_pts[i, 0] - proj_px[i, 0], det.frame_pts[i, 1] - proj_px[i, 1]))
+                        all_dist_m.append(dist_m)
+                        w_metrics.writerow([
+                            frame_idx, kpt_id,
+                            f"{det.frame_pts[i, 0]:.2f}", f"{det.frame_pts[i, 1]:.2f}",
+                            f"{proj_px[i, 0]:.2f}", f"{proj_px[i, 1]:.2f}",
+                            f"{det.confs[i]:.4f}",
+                            f"{rx_m:.3f}", f"{ry_m:.3f}",
+                            f"{ex_m:.3f}", f"{ey_m:.3f}",
+                            f"{dist_m:.3f}",
+                        ])
+                        w_corr.writerow([
+                            frame_idx, kpt_id, "aceptado", "ptz_ok", 1,
+                            f"{det.confs[i]:.4f}",
+                            f"{det.frame_pts[i, 0]:.2f}", f"{det.frame_pts[i, 1]:.2f}",
+                            f"{proj_px[i, 0]:.2f}", f"{proj_px[i, 1]:.2f}",
+                            f"{diff_px:.2f}",
+                            f"{rx_m:.3f}", f"{ry_m:.3f}",
+                            f"{ex_m:.3f}", f"{ey_m:.3f}",
+                            f"{dist_m:.3f}",
+                            n_kpts, 0,
+                        ])
+
+                if sink is not None and panel_renderer is not None:
+                    vis_pts = det.frame_pts if (det is not None and len(det.frame_pts) > 0) else None
+                    vis_labels = det.labels if det is not None else []
+                    left_panel = panel_renderer.render(
+                        frame=frame,
+                        frame_to_pitch=frame_to_pitch,
+                        detected_frame_pts=vis_pts,
+                    )
+                    right_panel = annotate_video_frame(
+                        frame=frame,
+                        frame_idx=frame_idx,
+                        last_yolo_frame=last_yolo_frame,
+                        all_vertices=all_vertices,
+                        pitch_to_frame=pitch_to_frame,
+                        detected_frame_pts=vis_pts,
+                        detected_labels=vis_labels,
+                    )
+                    if out_h != fh:
+                        right_panel = cv2.resize(right_panel, (out_rw, out_h), interpolation=cv2.INTER_LINEAR)
+                    sink.write_frame(np.hstack([left_panel, right_panel]))
+    finally:
+        if sink is not None:
+            sink.close()
+
+    elapsed = time.perf_counter() - start_time
+    processed_frames = len(frames_bgr)
+    fps = processed_frames / elapsed if elapsed > 0 else 0.0
+    med_m, p95_m, max_m = _safe_median_p95_max(all_dist_m)
+
+    p_seq = [d.pitch_pts if d is not None and len(d.pitch_pts) > 0 else None for d in detections_by_frame]
+    f_seq = [d.frame_pts if d is not None and len(d.frame_pts) > 0 else None for d in detections_by_frame]
+    ptz_eval = evaluate_homography_sequence(h_final_list, p_seq, f_seq, fw, fh, ptz_params=ptz_res.smooth_ptz_params)
+
+    metrics: dict[str, Any] = {
+        "task": "homography",
+        "method": "ptz",
+        "profile": profile_name,
+        "model_format": model_format,
+        "model": model_path,
+        "device": str(device),
+        "processed_frames": processed_frames,
+        "yolo_eval_frames": yolo_eval_frames,
+        "yolo_stride": h_cfg.yolo_stride,
+        "valid_homographies": valid_homographies,
+        "homography_rate": round(valid_homographies / processed_frames, 4) if processed_frames else 0.0,
+        "shot_segments": len(ptz_res.segments),
+        "main_camera_frames": int(ptz_res.is_main_frame.sum()),
+        "cam_pos_cm": [round(float(v), 2) for v in ptz_res.cam_pos_cm],
+        "calib_rmse_px": round(float(ptz_res.calib_rmse_px), 3) if np.isfinite(ptz_res.calib_rmse_px) else None,
+        "ema_median_dist_m": round(med_m, 4) if med_m is not None else None,
+        "ema_p95_dist_m": round(p95_m, 4) if p95_m is not None else None,
+        "ema_max_dist_m": round(max_m, 4) if max_m is not None else None,
+        "ptz_eval": ptz_eval,
+        "comparison": comparison_summary,
+        "comparison_video": comparison_video_path,
+        "elapsed_s": round(elapsed, 2),
+        "fps": round(fps, 2),
+        "csv_homography": str(csv_metrics_path),
+        "csv_corrected": str(csv_corrected_path),
+        "video_homography": str(video_output_path) if h_cfg.write_video else None,
+    }
+    return metrics
+
+
 def run_homography_inference(cfg: dict[str, Any]) -> dict[str, Any]:
-    """Ejecuta homografía estabilizada (LK + EMA + Doble Pasada) y genera video + 2 CSVs."""
+    """Ejecuta homografía estabilizada ('ptz' o legacy 'ransac') y genera video + CSVs."""
+    h_cfg = HomographyConfig.from_dict(cfg)
+    if h_cfg.method == "ptz" or h_cfg.debug.compare_with_legacy:
+        return _run_homography_ptz_offline(cfg, h_cfg)
+    return _run_homography_legacy_online(cfg)
+
+
+def _run_homography_legacy_online(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Ejecuta homografía estabilizada legacy (LK + EMA + Doble Pasada RANSAC) y genera video + 2 CSVs."""
     video_path = str(cfg["video"])
     model_path = str(cfg["model"])
     model_format = infer_model_format(model_path, cfg.get("model_format"))
@@ -164,7 +487,7 @@ def run_homography_inference(cfg: dict[str, Any]) -> dict[str, Any]:
     inf_cfg = cfg.get("inference", {})
     homo_cfg = cfg.get("homography", {})
 
-    imgsz = int(inf_cfg.get("imgsz", 1280))
+    imgsz = int(homo_cfg.get("imgsz", inf_cfg.get("imgsz", 1280)))
     yolo_conf = float(homo_cfg.get("conf", 0.5))
     kpt_conf_thresh = float(homo_cfg.get("kpt_conf", yolo_conf))
     max_frames = inf_cfg.get("max_frames")

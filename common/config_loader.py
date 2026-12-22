@@ -57,7 +57,8 @@ def load_config(
     if frame_stride_override is not None:
         stride_val = max(1, frame_stride_override)
         inf["frame_stride"] = stride_val
-        cfg.setdefault("homography", {})["yolo_stride"] = stride_val
+        if task == "homography":
+            cfg.setdefault("homography", {})["yolo_stride"] = stride_val
     if device_override is not None:
         cfg["device"] = int(device_override) if device_override.isdigit() else device_override
 

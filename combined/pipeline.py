@@ -1,9 +1,10 @@
 """Pipeline combinado de 3 modelos (balón, jugadores, homografía) proyectados en plano 2D.
 
-Mantiene las 2 pasadas para los 3 módulos:
-- Pasada 1: lectura única acelerada con ThreadedOpenCVReader + inferencia YOLO (ball, player, homography).
-- Pasada 2: postprocesamiento de balón (Kalman+Viterbi+PCHIP), jugadores (Kalman+Hungarian+PCHIP)
-  y homografía (EMA doble pasado forward+backward), seguido de proyección en plano 2D con supervision.
+Mantiene las 2 pasadas para los 3 módulos con umbrales independientes por proyecto:
+- Pasada 1: lectura única acelerada con ThreadedOpenCVReader + inferencia YOLO (ball, player, homography)
+  con homografía estabilizada en tiempo real mediante Doble Pasada + Flujo Óptico LK + EMA.
+- Pasada 2: postprocesamiento de balón (Kalman+Viterbi+PCHIP) y jugadores (Kalman+Hungarian+PCHIP),
+  seguido de proyección de jugadores y balón en plano 2D FIFA (105m x 68m) + video y CSVs unificados.
 """
 
 import argparse
@@ -13,34 +14,40 @@ import json
 import time
 from collections import deque
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
+
 import cv2
 import numpy as np
 import supervision as sv
-import torch
 from ultralytics import YOLO
+
 from ball.postprocess import run_ball_postprocess
 from common.config_loader import load_config
 from common.video_reader import ThreadedOpenCVReader
-from homography.geometry import compute_homography, project_points
-from homography.pitch_config import (
-    SoccerPitchConfiguration,
-    build_edges_for_model,
-    build_keypoint_dictionary,
+from homography.config import HomographyConfig
+from homography.geometry import (
+    ViewTransformer,
+    pitch_polylines,
+    project_h,
+    solve_homography_two_pass,
 )
-from homography.stabilizer import HomographyStabilizer
+from homography.infer import (
+    SECONDARY_KPT_IDS,
+    ThreadedVideoWriter,
+    _extract_first_keypoints,
+    infer_model_format,
+    resolve_execution_device,
+)
+from homography.pitch_config import (
+    CONFIG,
+    KEYPOINT_DICT,
+    MODEL_KEYPOINT_LABELS,
+    MODEL_VERTICES,
+    SoccerPitchConfiguration,
+)
+from homography.ptz_pipeline import FrameKeypointDetections, solve_ptz_homography_sequence
+from homography.stabilizer import OpticalFlowEMAStabilizer
 from player.postprocess import run_player_postprocess
-
-
-def _resolve_device(requested_device: Any) -> Any:
-    """Resuelve dispositivo CUDA o hace fallback automático a CPU si no hay GPU."""
-    if requested_device == "cpu":
-        return "cpu"
-    if isinstance(requested_device, int) or str(requested_device).startswith("cuda") or str(requested_device).isdigit():
-        if not torch.cuda.is_available():
-            print(f"[COMBINED] CUDA no disponible; usando 'cpu' en lugar de '{requested_device}'.", flush=True)
-            return "cpu"
-    return requested_device
 
 
 def _draw_pitch_2d(
@@ -51,7 +58,7 @@ def _draw_pitch_2d(
     margin_bot: int,
     pitch_cfg: SoccerPitchConfiguration,
 ) -> np.ndarray:
-    """Dibuja una cancha 2D a escala métrica exacta (120m x 70m)."""
+    """Dibuja una cancha 2D a escala métrica exacta FIFA (105m x 68m)."""
     img = np.full((canvas_h, canvas_w, 3), (26, 72, 30), dtype=np.uint8)
     length_m = pitch_cfg.length / 100.0
     width_m = pitch_cfg.width / 100.0
@@ -79,16 +86,18 @@ def _draw_pitch_2d(
 
     # Círculo central y punto central
     center_px = to_px(length_m / 2.0, width_m / 2.0)
-    r_px = int(round((pitch_cfg.centre_circle_radius / 100.0) * sx))
-    cv2.circle(img, center_px, r_px, line_col, 2, cv2.LINE_AA)
+    r_px_x = int(round((pitch_cfg.centre_circle_radius / 100.0) * sx))
+    r_px_y = int(round((pitch_cfg.centre_circle_radius / 100.0) * sy))
+    cv2.ellipse(img, center_px, (r_px_x, r_px_y), 0, 0, 360, line_col, 2, cv2.LINE_AA)
     cv2.circle(img, center_px, 3, line_col, -1)
 
-    # Áreas grandes, áreas chicas y puntos penales
+    # Áreas grandes, áreas chicas, puntos penales y arcos D
     pb_l = pitch_cfg.penalty_box_length / 100.0
     pb_w = pitch_cfg.penalty_box_width / 100.0
     gb_l = pitch_cfg.goal_box_length / 100.0
     gb_w = pitch_cfg.goal_box_width / 100.0
     ps_d = pitch_cfg.penalty_spot_distance / 100.0
+    r_m = pitch_cfg.centre_circle_radius / 100.0
 
     cv2.rectangle(img, to_px(0.0, (width_m - pb_w) / 2.0), to_px(pb_l, (width_m + pb_w) / 2.0), line_col, 2)
     cv2.rectangle(img, to_px(length_m - pb_l, (width_m - pb_w) / 2.0), to_px(length_m, (width_m + pb_w) / 2.0), line_col, 2)
@@ -96,6 +105,22 @@ def _draw_pitch_2d(
     cv2.rectangle(img, to_px(length_m - gb_l, (width_m - gb_w) / 2.0), to_px(length_m, (width_m + gb_w) / 2.0), line_col, 2)
     cv2.circle(img, to_px(ps_d, width_m / 2.0), 3, line_col, -1)
     cv2.circle(img, to_px(length_m - ps_d, width_m / 2.0), 3, line_col, -1)
+
+    d_diff = pb_l - ps_d
+    if 0.0 < d_diff < r_m:
+        ang_deg = float(np.degrees(np.arccos(d_diff / r_m)))
+        cv2.ellipse(img, to_px(ps_d, width_m / 2.0), (r_px_x, r_px_y), 0, -ang_deg, ang_deg, line_col, 2, cv2.LINE_AA)
+        cv2.ellipse(
+            img,
+            to_px(length_m - ps_d, width_m / 2.0),
+            (r_px_x, r_px_y),
+            0,
+            180.0 - ang_deg,
+            180.0 + ang_deg,
+            line_col,
+            2,
+            cv2.LINE_AA,
+        )
 
     # Barra superior HUD
     cv2.rectangle(img, (0, 0), (canvas_w, margin_top - 10), (16, 20, 24), -1)
@@ -108,21 +133,21 @@ def _color_for_player(class_id: int, track_id: int) -> tuple[int, int, int]:
         return (0, 215, 255)   # Portero: amarillo
     if class_id == 3:
         return (0, 140, 255)   # Árbitro: naranja
-    hue = (track_id * 47) % 180
+    hue = (abs(track_id) * 47) % 180
     hsv = np.uint8([[[hue, 220, 235]]])
     bgr = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)[0][0]
     return (int(bgr[0]), int(bgr[1]), int(bgr[2]))
 
 
-def _load_clean_players(csv_path: Path) -> dict[int, list[dict[str, Any]]]:
+def _load_players_csv(csv_path: Path, is_clean: bool) -> dict[int, list[dict[str, Any]]]:
     by_frame: dict[int, list[dict[str, Any]]] = {}
     with open(csv_path, mode="r", encoding="utf-8") as f:
         for row in csv.DictReader(f):
             fr = int(row["frame"])
             by_frame.setdefault(fr, []).append({
-                "track_id": int(row["track_id"]),
+                "track_id": int(row["track_id"]) if is_clean else -1,
                 "class_id": int(row["class_id"]),
-                "source": row["source"],
+                "source": row["source"] if is_clean else "raw",
                 "confidence": float(row["confidence"]),
                 "x1": float(row["x1"]),
                 "y1": float(row["y1"]),
@@ -132,6 +157,27 @@ def _load_clean_players(csv_path: Path) -> dict[int, list[dict[str, Any]]]:
                 "cy": float(row["cy"]),
                 "foot_y": float(row["y2"]),
             })
+    return by_frame
+
+
+def _load_ball_csv(csv_path: Path, is_clean: bool) -> dict[int, dict[str, Any]]:
+    by_frame: dict[int, dict[str, Any]] = {}
+    with open(csv_path, mode="r", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            fr = int(row["frame"])
+            conf = float(row["confidence"])
+            if not is_clean and fr in by_frame and conf <= by_frame[fr]["confidence"]:
+                continue
+            by_frame[fr] = {
+                "source": row["source"] if is_clean else "raw",
+                "confidence": conf,
+                "x1": float(row["x1"]),
+                "y1": float(row["y1"]),
+                "x2": float(row["x2"]),
+                "y2": float(row["y2"]),
+                "cx": float(row["cx"]),
+                "cy": float(row["cy"]),
+            }
     return by_frame
 
 
@@ -198,9 +244,18 @@ def _detect_aerial_arcs(
     return arcs
 
 
+def _project_px_to_m(vt_f2p: Optional[ViewTransformer], x_px: float, y_px: float) -> Optional[np.ndarray]:
+    if vt_f2p is None:
+        return None
+    pt_cm = vt_f2p.transform_points(np.array([[x_px, y_px]], dtype=np.float32))[0]
+    if not np.all(np.isfinite(pt_cm)):
+        return None
+    return (pt_cm / 100.0).astype(np.float32)
+
+
 def _flatten_ball_for_2d(
     ball_by_f: dict[int, dict[str, Any]],
-    h_by_frame: dict[int, np.ndarray | None],
+    f2p_by_frame: dict[int, Optional[ViewTransformer]],
 ) -> tuple[dict[int, dict[str, Any]], list[tuple[int, int]]]:
     """Proyecta parábolas aéreas en línea recta sobre el plano 2D (en metros si hay H)."""
     arcs = _detect_aerial_arcs(ball_by_f)
@@ -208,15 +263,9 @@ def _flatten_ball_for_2d(
 
     for f_start, f_end in arcs:
         b0, b1 = ball_by_f[f_start], ball_by_f[f_end]
-        h0, h1 = h_by_frame.get(f_start), h_by_frame.get(f_end)
-        p0_m = project_points(h0, np.array([[b0["cx"], b0["cy"]]], dtype=np.float32))[0] if h0 is not None else None
-        p1_m = project_points(h1, np.array([[b1["cx"], b1["cy"]]], dtype=np.float32))[0] if h1 is not None else None
-        both_m_valid = (
-            p0_m is not None
-            and p1_m is not None
-            and bool(np.all(np.isfinite(p0_m)))
-            and bool(np.all(np.isfinite(p1_m)))
-        )
+        p0_m = _project_px_to_m(f2p_by_frame.get(f_start), b0["cx"], b0["cy"])
+        p1_m = _project_px_to_m(f2p_by_frame.get(f_end), b1["cx"], b1["cy"])
+        both_m_valid = p0_m is not None and p1_m is not None
 
         span = max(1, f_end - f_start)
         for f in range(f_start, f_end + 1):
@@ -236,24 +285,6 @@ def _flatten_ball_for_2d(
     return proj, arcs
 
 
-def _load_clean_ball(csv_path: Path) -> dict[int, dict[str, Any]]:
-    by_frame: dict[int, dict[str, Any]] = {}
-    with open(csv_path, mode="r", encoding="utf-8") as f:
-        for row in csv.DictReader(f):
-            fr = int(row["frame"])
-            by_frame[fr] = {
-                "source": row["source"],
-                "confidence": float(row["confidence"]),
-                "x1": float(row["x1"]),
-                "y1": float(row["y1"]),
-                "x2": float(row["x2"]),
-                "y2": float(row["y2"]),
-                "cx": float(row["cx"]),
-                "cy": float(row["cy"]),
-            }
-    return by_frame
-
-
 def _annotate_left_panel_sv(
     frame: np.ndarray,
     frame_idx: int,
@@ -261,40 +292,33 @@ def _annotate_left_panel_sv(
     ball: dict[str, Any] | None,
     box_annotator: sv.BoxAnnotator,
     label_annotator: sv.LabelAnnotator,
-    h_matrix: np.ndarray | None,
-    specs: list[Any],
-    edges: list[tuple[int, int]],
+    h_p2f: np.ndarray | None,
+    wireframe_lines: list[np.ndarray],
     vid_w: int,
     vid_h: int,
 ) -> np.ndarray:
-    """Anota el frame original usando supervision (BoxAnnotator + LabelAnnotator)."""
+    """Anota el frame original usando supervision (BoxAnnotator + LabelAnnotator) + wireframe de cancha."""
     annotated = frame.copy()
     h_src, w_src = frame.shape[:2]
 
-    # Wireframe sutil de cancha si hay homografía válida
-    if h_matrix is not None:
-        try:
-            inv_h = np.linalg.inv(h_matrix)
-            real_pts_m = np.array([[s.x_m, s.y_m] for s in specs], dtype=np.float32)
-            reproj_px = project_points(inv_h, real_pts_m)
-            for a_idx, b_idx in edges:
-                pa, pb = reproj_px[a_idx], reproj_px[b_idx]
-                if (
-                    -w_src < pa[0] < 2 * w_src
-                    and -h_src < pa[1] < 2 * h_src
-                    and -w_src < pb[0] < 2 * w_src
-                    and -h_src < pb[1] < 2 * h_src
-                ):
-                    cv2.line(
+    if h_p2f is not None:
+        bound = 2 * max(w_src, h_src)
+        for line in wireframe_lines:
+            xy, valid = project_h(line, h_p2f)
+            valid &= (np.abs(xy[:, 0]) < bound) & (np.abs(xy[:, 1]) < bound)
+            idx = np.flatnonzero(valid)
+            if idx.size < 2:
+                continue
+            for seg in np.split(idx, np.where(np.diff(idx) > 1)[0] + 1):
+                if len(seg) >= 2:
+                    cv2.polylines(
                         annotated,
-                        (int(round(pa[0])), int(round(pa[1]))),
-                        (int(round(pb[0])), int(round(pb[1]))),
+                        [np.round(xy[seg]).astype(np.int32)],
+                        False,
                         (255, 220, 80),
                         1,
                         cv2.LINE_AA,
                     )
-        except np.linalg.LinAlgError:
-            pass
 
     xyxy_list: list[list[float]] = []
     class_ids: list[int] = []
@@ -306,7 +330,7 @@ def _annotate_left_panel_sv(
         class_ids.append(p["class_id"])
         tracker_ids.append(p["track_id"])
         role = {1: "GK", 2: "P", 3: "REF"}.get(p["class_id"], "P")
-        labels.append(f"{role}#{p['track_id']}")
+        labels.append(f"{role}#{p['track_id']}" if p["track_id"] >= 0 else role)
 
     if ball is not None:
         xyxy_list.append([ball["x1"], ball["y1"], ball["x2"], ball["y2"]])
@@ -324,15 +348,24 @@ def _annotate_left_panel_sv(
         annotated = label_annotator.annotate(scene=annotated, detections=dets, labels=labels)
 
     resized = cv2.resize(annotated, (vid_w, vid_h), interpolation=cv2.INTER_AREA)
-    cv2.rectangle(resized, (10, 10), (195, 40), (16, 20, 24), -1)
-    cv2.putText(resized, f"Frame: {frame_idx}", (18, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2, cv2.LINE_AA)
+    cv2.rectangle(resized, (10, 10), (250, 40), (16, 20, 24), -1)
+    h_tag = "H: OK" if h_p2f is not None else "H: N/A"
+    cv2.putText(
+        resized,
+        f"Frame: {frame_idx} | {h_tag}",
+        (18, 32),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.58,
+        (255, 255, 255),
+        2,
+        cv2.LINE_AA,
+    )
     return resized
 
 
 def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
-    """Ejecuta los 3 modelos en 2 pasadas y proyecta jugadores + balón en el plano 2D."""
-    video_path = cfg["video"]
-    device = _resolve_device(cfg.get("device", 0))
+    """Ejecuta los 3 módulos con sus propios umbrales y proyecta jugadores + balón en el plano 2D."""
+    video_path = str(cfg["video"])
     base_out = Path(cfg.get("base_output_dir", cfg.get("output_dir", "outputs")))
     combined_dir = Path(cfg["task_output_dir"])
     combined_dir.mkdir(parents=True, exist_ok=True)
@@ -348,74 +381,120 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
     player_cfg = cfg.get("player", {})
     homo_cfg = cfg.get("homography", {})
 
-    imgsz = int(inf_cfg.get("imgsz", 1280))
-    base_conf = float(inf_cfg.get("conf", 0.25))
+    global_imgsz = int(inf_cfg.get("imgsz", 1280))
+    global_conf = float(inf_cfg.get("conf", 0.25))
     max_frames = inf_cfg.get("max_frames")
-    stride = int(inf_cfg.get("frame_stride", 1))
-    log_interval = int(inf_cfg.get("log_interval", 50))
+    if max_frames is not None and int(max_frames) < 0:
+        max_frames = None
+    stride = max(1, int(inf_cfg.get("frame_stride", 1)))
+    log_interval = max(1, int(inf_cfg.get("log_interval", 50)))
 
+    # Umbrales independientes por proyecto
+    ball_imgsz = int(ball_cfg.get("imgsz", global_imgsz))
+    ball_conf = float(ball_cfg.get("conf", global_conf))
     ball_class_id = int(ball_cfg.get("class_id", 0))
+
+    player_imgsz = int(player_cfg.get("imgsz", global_imgsz))
+    player_conf = float(player_cfg.get("conf", global_conf))
     player_classes = player_cfg.get("classes")
     player_exclude = {int(c) for c in player_cfg.get("exclude_classes", [0])}
-    player_conf = float(player_cfg.get("conf", base_conf))
 
-    homo_conf = float(homo_cfg.get("conf", base_conf))
-    kpt_conf_thresh = float(homo_cfg.get("kpt_conf", 0.35))
-    ransac_thresh_m = float(homo_cfg.get("ransac_thresh_m", 2.0))
+    homo_imgsz = int(homo_cfg.get("imgsz", global_imgsz))
+    homo_conf = float(homo_cfg.get("conf", 0.5))
+    kpt_conf_thresh = float(homo_cfg.get("kpt_conf", homo_conf))
+    homo_yolo_stride = max(1, int(homo_cfg.get("yolo_stride", 3)))
+    border_margin_px = float(homo_cfg.get("border_margin_px", 10.0))
+    gating_radius_px = float(homo_cfg.get("gating_radius_px", 90.0))
+    ransac_thresh_px = float(homo_cfg.get("ransac_thresh_px", 8.0))
+    pass2_primary_thresh_px = float(homo_cfg.get("pass2_primary_thresh_px", 10.0))
+    pass2_secondary_thresh_px = float(homo_cfg.get("pass2_secondary_thresh_px", 6.0))
+    max_ema_alpha = float(homo_cfg.get("max_ema_alpha", 0.45))
+    max_consecutive_misses = int(homo_cfg.get("max_consecutive_misses", 15))
 
     models_cfg = cfg["models"]
+    explicit_fmt = cfg.get("model_format")
+    req_device = cfg.get("device", 0)
+    ball_device = resolve_execution_device(req_device, infer_model_format(str(models_cfg["ball"]), explicit_fmt))
+    player_device = resolve_execution_device(req_device, infer_model_format(str(models_cfg["player"]), explicit_fmt))
+    homo_device = resolve_execution_device(req_device, infer_model_format(str(models_cfg["homography"]), explicit_fmt))
+
+    print(
+        f"[COMBINED] Umbrales -> "
+        f"Ball(imgsz={ball_imgsz}, conf={ball_conf:.2f}) | "
+        f"Player(imgsz={player_imgsz}, conf={player_conf:.2f}) | "
+        f"Homography(imgsz={homo_imgsz}, conf={homo_conf:.2f}, kpt_conf={kpt_conf_thresh:.2f}, yolo_stride={homo_yolo_stride})",
+        flush=True,
+    )
+
     ball_model = YOLO(models_cfg["ball"], task="detect")
     player_model = YOLO(models_cfg["player"], task="detect")
     homo_model = YOLO(models_cfg["homography"], task="pose")
 
-    kpt_shape = getattr(homo_model.model, "kpt_shape", None)
-    num_model_kpts = int(kpt_shape[0]) if kpt_shape else 30
-    pitch_cfg = SoccerPitchConfiguration()
-    specs = build_keypoint_dictionary(num_keypoints=num_model_kpts, config=pitch_cfg)
-    specs_by_idx = {s.model_idx: s for s in specs}
-    edges = build_edges_for_model(specs, config=pitch_cfg)
-
-    stabilizer = HomographyStabilizer(
-        max_jump_px=float(homo_cfg.get("max_jump_px", 35.0)),
-        max_geom_err_m=float(homo_cfg.get("max_geom_err_m", 2.5)),
-        max_hold_frames=int(homo_cfg.get("max_hold_frames", 2)),
-        h_ema_alpha=float(homo_cfg.get("h_ema_alpha", 0.45)),
-        kpt_ema_alpha=float(homo_cfg.get("kpt_ema_alpha", 0.45)),
-        frame_stride=stride,
-    )
-
     video_info = sv.VideoInfo.from_video_path(video_path)
+    fw, fh = video_info.width, video_info.height
     total_frames = (
         min(video_info.total_frames, max_frames)
         if (max_frames and video_info.total_frames)
         else (max_frames or video_info.total_frames)
     )
 
+    h_cfg = HomographyConfig.from_dict(cfg)
+    use_ptz = h_cfg.method == "ptz"
+    stabilizer = OpticalFlowEMAStabilizer(fw=fw, fh=fh, max_ema_alpha=max_ema_alpha)
+
     ball_raw_csv = ball_dir / "detections_raw.csv"
     player_raw_csv = player_dir / "detections_player.csv"
-    homo_csv = homo_dir / "keypoints_homography.csv"
+    homo_metrics_csv = homo_dir / "keypoints_metrics.csv"
+    homo_corr_csv = homo_dir / "keypoints_pasada2_corregidos.csv"
     proj_csv = combined_dir / "projections_2d.csv"
 
-    frames_data: list[dict[str, Any]] = []
+    h_p2f_by_frame: dict[int, Optional[np.ndarray]] = {}
+    ptz_frames: list[np.ndarray] = []
+    ptz_frame_indices: list[int] = []
+    ptz_kpt_dets: list[Optional[FrameKeypointDetections]] = []
+    ptz_player_boxes: list[list[tuple[float, float, float, float]]] = []
+    processed_frames = 0
+    yolo_eval_frames = 0
+    valid_homographies = 0
+    ema_resets = 0
     start_t = time.perf_counter()
 
     # =========================================================================
-    # PASADA 1: Lectura única acelerada (ThreadedOpenCVReader) + 3 modelos YOLO
+    # PASADA 1: Lectura única acelerada + 3 modelos + Homografía LK/EMA
     # =========================================================================
-    print("[COMBINED Pasada 1/2] Inferencia conjunta (ball + player + homography)...", flush=True)
-    with ThreadedOpenCVReader(video_path, max_frames=max_frames, stride=stride) as reader, open(
-        ball_raw_csv, mode="w", newline="", encoding="utf-8"
-    ) as f_ball, open(player_raw_csv, mode="w", newline="", encoding="utf-8") as f_player:
+    print("[COMBINED Pasada 1/2] Inferencia conjunta (ball + player + homography LK+EMA)...", flush=True)
+    with (
+        ThreadedOpenCVReader(video_path, max_frames=max_frames, stride=stride) as reader,
+        open(ball_raw_csv, mode="w", newline="", encoding="utf-8") as f_ball,
+        open(player_raw_csv, mode="w", newline="", encoding="utf-8") as f_player,
+        open(homo_metrics_csv, mode="w", newline="", encoding="utf-8") as f_h_metrics,
+        open(homo_corr_csv, mode="w", newline="", encoding="utf-8") as f_h_corr,
+    ):
         w_ball = csv.writer(f_ball)
         w_ball.writerow(["frame", "class_id", "confidence", "x1", "y1", "x2", "y2", "cx", "cy", "width", "height"])
+
         w_player = csv.writer(f_player)
         w_player.writerow(["frame", "class_id", "confidence", "x1", "y1", "x2", "y2", "cx", "cy", "width", "height"])
 
-        for frame_idx, frame in reader:
-            scene_cut = stabilizer.detect_scene_cut(frame)
+        w_h_metrics = csv.writer(f_h_metrics)
+        w_h_metrics.writerow([
+            "frame", "kpt_id", "det_px_x", "det_px_y", "proj_px_x", "proj_px_y",
+            "kpt_conf", "real_m_x", "real_m_y", "est_m_x", "est_m_y", "dist_m",
+        ])
 
+        w_h_corr = csv.writer(f_h_corr)
+        w_h_corr.writerow([
+            "frame", "kpt_id", "estado", "motivo", "usado_h", "kpt_conf",
+            "det_px_x", "det_px_y", "ema_px_x", "ema_px_y", "diff_px",
+            "real_m_x", "real_m_y", "ema_m_x", "ema_m_y", "dist_ema_m",
+            "n_inliers_h", "ema_reset",
+        ])
+
+        for frame_idx, frame in reader:
             # 1) Ball
-            res_b = ball_model(frame, imgsz=imgsz, conf=base_conf, classes=[ball_class_id], device=device, verbose=False)[0]
+            res_b = ball_model(
+                frame, imgsz=ball_imgsz, conf=ball_conf, classes=[ball_class_id], device=ball_device, verbose=False
+            )[0]
             det_b = sv.Detections.from_ultralytics(res_b)
             for i, (x1, y1, x2, y2) in enumerate(det_b.xyxy):
                 cls_id = int(det_b.class_id[i]) if det_b.class_id is not None else ball_class_id
@@ -428,12 +507,16 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                 ])
 
             # 2) Player
-            res_p = player_model(frame, imgsz=imgsz, conf=player_conf, classes=player_classes, device=device, verbose=False)[0]
+            res_p = player_model(
+                frame, imgsz=player_imgsz, conf=player_conf, classes=player_classes, device=player_device, verbose=False
+            )[0]
             det_p = sv.Detections.from_ultralytics(res_p)
+            frame_p_boxes: list[tuple[float, float, float, float]] = []
             for i, (x1, y1, x2, y2) in enumerate(det_p.xyxy):
                 cls_id = int(det_p.class_id[i]) if det_p.class_id is not None else -1
                 if cls_id in player_exclude:
                     continue
+                frame_p_boxes.append((float(x1), float(y1), float(x2), float(y2)))
                 conf = float(det_p.confidence[i]) if det_p.confidence is not None else 0.0
                 w_player.writerow([
                     frame_idx, cls_id, f"{conf:.4f}",
@@ -443,143 +526,275 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                 ])
 
             # 3) Homography
-            res_h = homo_model(frame, imgsz=imgsz, conf=homo_conf, device=device, verbose=False)[0]
-            raw_kpts: list[dict[str, Any]] = []
-            if res_h.keypoints is not None and len(res_h.keypoints.data) > 0:
-                kpts_data = res_h.keypoints.data[0].cpu().numpy()
-                for idx, (x_px, y_px, k_conf) in enumerate(kpts_data):
-                    if idx >= len(specs) or float(k_conf) < kpt_conf_thresh:
-                        continue
-                    spec = specs[idx]
-                    raw_kpts.append({
-                        "keypoint_idx": spec.model_idx,
-                        "roboflow_id": spec.roboflow_id,
-                        "keypoint_name": spec.name,
-                        "confidence": float(k_conf),
-                        "det_x_px": float(x_px),
-                        "det_y_px": float(y_px),
-                        "raw_x_px": float(x_px),
-                        "raw_y_px": float(y_px),
-                        "real_x_m": spec.x_m,
-                        "real_y_m": spec.y_m,
-                        "proj_x_m": None,
-                        "proj_y_m": None,
-                        "real_x_px": None,
-                        "real_y_px": None,
-                        "dist_m": None,
-                        "is_inlier": False,
-                        "is_outlier": False,
-                        "source": "detected",
-                        "color_bgr": spec.color_bgr,
-                    })
+            if use_ptz:
+                ptz_frames.append(frame)
+                ptz_frame_indices.append(frame_idx)
+                ptz_player_boxes.append(frame_p_boxes)
+                if processed_frames % homo_yolo_stride == 0:
+                    yolo_eval_frames += 1
+                    res_h = homo_model(frame, imgsz=homo_imgsz, conf=homo_conf, device=homo_device, verbose=False)[0]
+                    xy_all, conf_all = _extract_first_keypoints(res_h, len(MODEL_VERTICES))
+                    mask = conf_all > kpt_conf_thresh if len(xy_all) > 0 else np.zeros((0,), dtype=bool)
+                    if mask.any():
+                        det_idx = np.flatnonzero(mask)
+                        ptz_kpt_dets.append(
+                            FrameKeypointDetections(
+                                pitch_pts=MODEL_VERTICES[det_idx],
+                                frame_pts=xy_all[det_idx],
+                                confs=conf_all[det_idx],
+                                labels=[MODEL_KEYPOINT_LABELS[i] for i in det_idx],
+                            )
+                        )
+                    else:
+                        ptz_kpt_dets.append(
+                            FrameKeypointDetections(
+                                pitch_pts=np.empty((0, 2), dtype=np.float32),
+                                frame_pts=np.empty((0, 2), dtype=np.float32),
+                                confs=np.empty((0,), dtype=np.float32),
+                                labels=[],
+                            )
+                        )
+                else:
+                    ptz_kpt_dets.append(None)
+                processed_frames += 1
+                if processed_frames % log_interval == 0 or (total_frames and frame_idx + 1 >= total_frames):
+                    elapsed = time.perf_counter() - start_t
+                    fps = processed_frames / elapsed if elapsed > 0 else 0.0
+                    pct = ((frame_idx + 1) / total_frames) * 100 if total_frames else 0.0
+                    print(
+                        f"[COMBINED Pasada 1/2][PTZ] Frame {frame_idx + 1}/{total_frames} ({pct:.1f}%) "
+                        f"| {fps:.2f} FPS",
+                        flush=True,
+                    )
+                continue
 
-            active_kpts, outlier_kpts = stabilizer.update_keypoints(frame_idx, raw_kpts, specs_by_idx)
-            if len(active_kpts) >= 4:
-                src_px = np.array([[r["det_x_px"], r["det_y_px"]] for r in active_kpts], dtype=np.float32)
-                dst_m = np.array([[r["real_x_m"], r["real_y_m"]] for r in active_kpts], dtype=np.float32)
-                h_cand, _ = compute_homography(src_px, dst_m, ransac_thresh_m=ransac_thresh_m, refine_inliers=True)
-                stabilizer.stabilize_homography(frame_idx, h_cand, frame.shape[:2])
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            stabilizer.track_step(gray)
 
-            frames_data.append({
-                "frame_idx": frame_idx,
-                "scene_cut": scene_cut,
-                "active_records": active_kpts,
-                "outlier_records": outlier_kpts,
-                "h_matrix": None,
-            })
+            if processed_frames % homo_yolo_stride == 0:
+                yolo_eval_frames += 1
+                res_h = homo_model(frame, imgsz=homo_imgsz, conf=homo_conf, device=homo_device, verbose=False)[0]
+                xy_all, conf_all = _extract_first_keypoints(res_h, len(MODEL_VERTICES))
+                mask = conf_all > kpt_conf_thresh if len(xy_all) > 0 else np.zeros((0,), dtype=bool)
 
-            processed = len(frames_data)
-            if processed % log_interval == 0 or (total_frames and frame_idx + 1 >= total_frames):
+                if mask.any():
+                    det_idx = np.flatnonzero(mask)
+                    frame_pts = xy_all[det_idx]
+                    pitch_pts = MODEL_VERTICES[det_idx]
+                    confs = conf_all[det_idx]
+                    labels = [MODEL_KEYPOINT_LABELS[i] for i in det_idx]
+
+                    use_gate = (
+                        stabilizer.h_ema is not None
+                        and stabilizer.frames_since_yolo <= 60
+                        and stabilizer.consecutive_yolo_misses < (
+                            10 if stabilizer.last_lk_inliers >= stabilizer.min_lk_inliers else 3
+                        )
+                    )
+                    h_meas, used_mask, n_prim, reasons = solve_homography_two_pass(
+                        labels=labels,
+                        frame_pts=frame_pts,
+                        pitch_pts=pitch_pts,
+                        confs=confs,
+                        fw=fw,
+                        fh=fh,
+                        h_gate=stabilizer.h_ema if use_gate else None,
+                        lk_inliers=stabilizer.last_lk_inliers,
+                        border_margin_px=border_margin_px,
+                        gating_radius_px=gating_radius_px,
+                        ransac_thresh_px=ransac_thresh_px,
+                        pass2_primary_thresh_px=pass2_primary_thresh_px,
+                        pass2_secondary_thresh_px=pass2_secondary_thresh_px,
+                        secondary_ids=SECONDARY_KPT_IDS,
+                        min_lk_inliers=stabilizer.min_lk_inliers,
+                    )
+
+                    if h_meas is not None:
+                        h_ema, is_reset = stabilizer.update_ema(
+                            h_meas, int(used_mask.sum()), n_prim, used_frame_pts=frame_pts[used_mask]
+                        )
+                        valid_homographies += 1
+                        if is_reset:
+                            ema_resets += 1
+
+                        ema_p2f = ViewTransformer.from_matrix(h_ema)
+                        ema_f2p = ema_p2f.inverse()
+                        meas_p2f = ViewTransformer.from_matrix(h_meas)
+                        meas_f2p = meas_p2f.inverse()
+
+                        proj_raw_px = meas_p2f.transform_points(pitch_pts)
+                        est_raw_cm = meas_f2p.transform_points(frame_pts)
+                        ema_px = ema_p2f.transform_points(pitch_pts)
+                        ema_cm = ema_f2p.transform_points(frame_pts)
+                        n_inl_h = int(used_mask.sum())
+                        reset_flag = 1 if is_reset else 0
+
+                        for i, kpt_id in enumerate(labels):
+                            rx_m, ry_m = pitch_pts[i, 0] / 100.0, pitch_pts[i, 1] / 100.0
+                            erx_m, ery_m = est_raw_cm[i, 0] / 100.0, est_raw_cm[i, 1] / 100.0
+                            dist_raw_m = float(np.hypot(rx_m - erx_m, ry_m - ery_m))
+                            w_h_metrics.writerow([
+                                frame_idx, kpt_id,
+                                f"{frame_pts[i, 0]:.2f}", f"{frame_pts[i, 1]:.2f}",
+                                f"{proj_raw_px[i, 0]:.2f}", f"{proj_raw_px[i, 1]:.2f}",
+                                f"{confs[i]:.4f}",
+                                f"{rx_m:.3f}", f"{ry_m:.3f}",
+                                f"{erx_m:.3f}", f"{ery_m:.3f}",
+                                f"{dist_raw_m:.3f}",
+                            ])
+
+                            emx_m, emy_m = ema_cm[i, 0] / 100.0, ema_cm[i, 1] / 100.0
+                            diff_px = float(np.hypot(frame_pts[i, 0] - ema_px[i, 0], frame_pts[i, 1] - ema_px[i, 1]))
+                            dist_ema_m = float(np.hypot(rx_m - emx_m, ry_m - emy_m))
+                            is_used = bool(used_mask[i])
+                            w_h_corr.writerow([
+                                frame_idx, kpt_id,
+                                "aceptado" if is_used else "rechazado",
+                                "ok" if is_used else reasons[i],
+                                1 if is_used else 0,
+                                f"{confs[i]:.4f}",
+                                f"{frame_pts[i, 0]:.2f}", f"{frame_pts[i, 1]:.2f}",
+                                f"{ema_px[i, 0]:.2f}", f"{ema_px[i, 1]:.2f}",
+                                f"{diff_px:.2f}",
+                                f"{rx_m:.3f}", f"{ry_m:.3f}",
+                                f"{emx_m:.3f}", f"{emy_m:.3f}",
+                                f"{dist_ema_m:.3f}",
+                                n_inl_h, reset_flag,
+                            ])
+                    else:
+                        stabilizer.consecutive_yolo_misses += 1
+                        if stabilizer.consecutive_yolo_misses > max_consecutive_misses:
+                            stabilizer.h_ema = None
+                else:
+                    stabilizer.consecutive_yolo_misses += 1
+                    if stabilizer.consecutive_yolo_misses > max_consecutive_misses:
+                        stabilizer.h_ema = None
+
+            h_p2f_by_frame[frame_idx] = stabilizer.h_ema.copy() if stabilizer.h_ema is not None else None
+
+            processed_frames += 1
+            if processed_frames % log_interval == 0 or (total_frames and frame_idx + 1 >= total_frames):
                 elapsed = time.perf_counter() - start_t
-                fps = processed / elapsed if elapsed > 0 else 0.0
+                fps = processed_frames / elapsed if elapsed > 0 else 0.0
                 pct = ((frame_idx + 1) / total_frames) * 100 if total_frames else 0.0
-                print(f"[COMBINED Pasada 1/2] Frame {frame_idx + 1}/{total_frames} ({pct:.1f}%) | {fps:.2f} FPS", flush=True)
+                print(
+                    f"[COMBINED Pasada 1/2] Frame {frame_idx + 1}/{total_frames} ({pct:.1f}%) "
+                    f"| {fps:.2f} FPS | H válidas: {valid_homographies}/{yolo_eval_frames}",
+                    flush=True,
+                )
+
+    if use_ptz and ptz_frames:
+        print("[COMBINED][PTZ] Calibrando cámara fija y suavizando secuencia...", flush=True)
+        ptz_res = solve_ptz_homography_sequence(
+            frames_bgr=ptz_frames,
+            detections_by_frame=ptz_kpt_dets,
+            cfg=h_cfg,
+            player_bboxes_by_frame=ptz_player_boxes,
+        )
+        with (
+            open(homo_metrics_csv, mode="a", newline="", encoding="utf-8") as f_h_metrics,
+            open(homo_corr_csv, mode="a", newline="", encoding="utf-8") as f_h_corr,
+        ):
+            w_h_metrics = csv.writer(f_h_metrics)
+            w_h_corr = csv.writer(f_h_corr)
+            for f_idx, det, h_mat in zip(ptz_frame_indices, ptz_kpt_dets, ptz_res.h_matrices):
+                h_p2f_by_frame[f_idx] = h_mat
+                if h_mat is not None:
+                    valid_homographies += 1
+                    if det is not None and len(det.frame_pts) > 0:
+                        try:
+                            p2f = ViewTransformer.from_matrix(h_mat)
+                            f2p = p2f.inverse()
+                            proj_px = p2f.transform_points(det.pitch_pts)
+                            est_cm = f2p.transform_points(det.frame_pts)
+                            n_kpts = len(det.labels)
+                            for i, kpt_id in enumerate(det.labels):
+                                rx_m, ry_m = det.pitch_pts[i, 0] / 100.0, det.pitch_pts[i, 1] / 100.0
+                                ex_m, ey_m = est_cm[i, 0] / 100.0, est_cm[i, 1] / 100.0
+                                dist_m = float(np.hypot(rx_m - ex_m, ry_m - ey_m))
+                                diff_px = float(np.hypot(det.frame_pts[i, 0] - proj_px[i, 0], det.frame_pts[i, 1] - proj_px[i, 1]))
+                                w_h_metrics.writerow([
+                                    f_idx, kpt_id,
+                                    f"{det.frame_pts[i, 0]:.2f}", f"{det.frame_pts[i, 1]:.2f}",
+                                    f"{proj_px[i, 0]:.2f}", f"{proj_px[i, 1]:.2f}",
+                                    f"{det.confs[i]:.4f}",
+                                    f"{rx_m:.3f}", f"{ry_m:.3f}",
+                                    f"{ex_m:.3f}", f"{ey_m:.3f}",
+                                    f"{dist_m:.3f}",
+                                ])
+                                w_h_corr.writerow([
+                                    f_idx, kpt_id, "aceptado", "ptz_ok", 1,
+                                    f"{det.confs[i]:.4f}",
+                                    f"{det.frame_pts[i, 0]:.2f}", f"{det.frame_pts[i, 1]:.2f}",
+                                    f"{proj_px[i, 0]:.2f}", f"{proj_px[i, 1]:.2f}",
+                                    f"{diff_px:.2f}",
+                                    f"{rx_m:.3f}", f"{ry_m:.3f}",
+                                    f"{ex_m:.3f}", f"{ey_m:.3f}",
+                                    f"{dist_m:.3f}",
+                                    n_kpts, 0,
+                                ])
+                        except np.linalg.LinAlgError:
+                            pass
 
     # =========================================================================
-    # PASADA 2: Postprocesamiento de los 3 modelos
+    # PASADA 2: Postprocesamiento de balón y jugadores
     # =========================================================================
-    print("[COMBINED Pasada 2/2] Postprocesando balón, jugadores y homografía (EMA doble pasado)...", flush=True)
+    print("[COMBINED Pasada 2/2] Postprocesando balón y jugadores...", flush=True)
 
-    # 1) Ball postprocess (sin render individual)
-    cfg_ball_pp = copy.deepcopy(cfg)
-    cfg_ball_pp["task_output_dir"] = str(ball_dir)
-    cfg_ball_pp.setdefault("ball", {}).setdefault("postprocess", {})["render_video"] = False
-    ball_pp_metrics = run_ball_postprocess(cfg_ball_pp, ball_raw_csv)
+    run_ball_pp = bool(ball_cfg.get("run_postprocess", True))
+    if run_ball_pp:
+        cfg_ball_pp = copy.deepcopy(cfg)
+        cfg_ball_pp["task_output_dir"] = str(ball_dir)
+        cfg_ball_pp.setdefault("ball", {}).setdefault("postprocess", {})["render_video"] = False
+        ball_pp_metrics = run_ball_postprocess(cfg_ball_pp, ball_raw_csv)
+        ball_by_f = _load_ball_csv(Path(ball_pp_metrics["csv_clean"]), is_clean=True)
+    else:
+        ball_pp_metrics = {"skipped": True, "csv_raw": str(ball_raw_csv)}
+        ball_by_f = _load_ball_csv(ball_raw_csv, is_clean=False)
 
-    # 2) Player postprocess (sin render individual)
-    cfg_player_pp = copy.deepcopy(cfg)
-    cfg_player_pp["task_output_dir"] = str(player_dir)
-    cfg_player_pp.setdefault("player", {}).setdefault("postprocess", {})["render_video"] = False
-    player_pp_metrics = run_player_postprocess(cfg_player_pp, player_raw_csv)
+    run_player_pp = bool(player_cfg.get("run_postprocess", True))
+    if run_player_pp:
+        cfg_player_pp = copy.deepcopy(cfg)
+        cfg_player_pp["task_output_dir"] = str(player_dir)
+        cfg_player_pp.setdefault("player", {}).setdefault("postprocess", {})["render_video"] = False
+        player_pp_metrics = run_player_postprocess(cfg_player_pp, player_raw_csv)
+        players_by_f = _load_players_csv(Path(player_pp_metrics["csv_clean"]), is_clean=True)
+    else:
+        player_pp_metrics = {"skipped": True, "csv_raw": str(player_raw_csv)}
+        players_by_f = _load_players_csv(player_raw_csv, is_clean=False)
 
-    # 3) Homography double-pass EMA + CSV
-    stabilizer.apply_double_pass_ema(frames_data, specs_by_idx, ransac_thresh_m=ransac_thresh_m)
+    # Precomputar transformadores frame -> cancha (cm)
+    f2p_by_frame: dict[int, Optional[ViewTransformer]] = {}
+    for fr, h_p2f in h_p2f_by_frame.items():
+        if h_p2f is not None:
+            try:
+                f2p_by_frame[fr] = ViewTransformer.from_matrix(h_p2f).inverse()
+            except np.linalg.LinAlgError:
+                f2p_by_frame[fr] = None
+        else:
+            f2p_by_frame[fr] = None
 
-    h_by_frame: dict[int, np.ndarray | None] = {}
-    last_valid_h: np.ndarray | None = None
-    last_valid_idx = -999
-    with open(homo_csv, mode="w", newline="", encoding="utf-8") as f_h:
-        w_h = csv.writer(f_h)
-        w_h.writerow([
-            "frame", "keypoint_idx", "roboflow_id", "keypoint_name", "confidence",
-            "det_x_px", "det_y_px", "real_x_m", "real_y_m", "proj_x_m", "proj_y_m",
-            "dist_m", "homography_valid", "num_kpts_frame", "raw_x_px", "raw_y_px",
-            "real_x_px", "real_y_px", "is_inlier", "is_outlier", "source",
-        ])
-        for fd in frames_data:
-            fr = fd["frame_idx"]
-            if fd["scene_cut"]:
-                last_valid_h = None
-            h_mat = fd["h_matrix"]
-            if h_mat is not None:
-                last_valid_h = h_mat
-                last_valid_idx = fr
-            elif last_valid_h is not None and (fr - last_valid_idx) <= max(6, 3 * stride):
-                h_mat = last_valid_h
-            h_by_frame[fr] = h_mat
-            h_valid = h_mat is not None
-            n_k = len(fd["active_records"])
-            for r in fd["active_records"] + fd["outlier_records"]:
-                w_h.writerow([
-                    fr, r["keypoint_idx"], r["roboflow_id"], r["keypoint_name"], f"{r['confidence']:.4f}",
-                    f"{r['det_x_px']:.2f}", f"{r['det_y_px']:.2f}", f"{r['real_x_m']:.2f}", f"{r['real_y_m']:.2f}",
-                    f"{r['proj_x_m']:.2f}" if r["proj_x_m"] is not None else "",
-                    f"{r['proj_y_m']:.2f}" if r["proj_y_m"] is not None else "",
-                    f"{r['dist_m']:.4f}" if r["dist_m"] is not None else "",
-                    h_valid, n_k, f"{r['raw_x_px']:.2f}", f"{r['raw_y_px']:.2f}",
-                    f"{r['real_x_px']:.2f}" if r.get("real_x_px") is not None else "",
-                    f"{r['real_y_px']:.2f}" if r.get("real_y_px") is not None else "",
-                    r.get("is_inlier", False), r.get("is_outlier", False), r.get("source", "detected"),
-                ])
-
-    # =========================================================================
-    # PROYECCIÓN 2D + RENDER FINAL (ThreadedOpenCVReader + supervision)
-    # =========================================================================
-    players_by_f = _load_clean_players(Path(player_pp_metrics["csv_clean"]))
-    ball_by_f = _load_clean_ball(Path(ball_pp_metrics["csv_clean"]))
-    ball_2d_by_f, detected_arcs = _flatten_ball_for_2d(ball_by_f, h_by_frame)
+    ball_2d_by_f, detected_arcs = _flatten_ball_for_2d(ball_by_f, f2p_by_frame)
     print(f"[COMBINED] Parábolas aéreas proyectadas al suelo 2D ({len(detected_arcs)}): {detected_arcs}", flush=True)
 
+    # =========================================================================
+    # PROYECCIÓN 2D + RENDER FINAL (ThreadedOpenCVReader + ThreadedVideoWriter)
+    # =========================================================================
     vid_w, vid_h = 960, 540
     canvas_w, canvas_h = 840, 540
     margin_x, margin_top, margin_bot = 35, 55, 25
     pitch_w = canvas_w - 2 * margin_x
     pitch_h = canvas_h - margin_top - margin_bot
-    length_m = pitch_cfg.length / 100.0
-    width_m = pitch_cfg.width / 100.0
-    base_pitch = _draw_pitch_2d(canvas_w, canvas_h, margin_x, margin_top, margin_bot, pitch_cfg)
+    length_m = CONFIG.length / 100.0
+    width_m = CONFIG.width / 100.0
+    base_pitch = _draw_pitch_2d(canvas_w, canvas_h, margin_x, margin_top, margin_bot, CONFIG)
+    wireframe_lines = pitch_polylines(CONFIG)
 
     profile_name = cfg.get("name", "run")
     videos_dir = Path(cfg.get("videos_output_dir", combined_dir))
     videos_dir.mkdir(parents=True, exist_ok=True)
     video_output = videos_dir / f"combined_2d_{profile_name}.mp4"
-
-    out_info = sv.VideoInfo(
-        width=vid_w + canvas_w,
-        height=canvas_h,
-        fps=max(1, round(video_info.fps / stride)) if video_info.fps else 30,
-        total_frames=len(frames_data),
-    )
+    out_fps = float(max(1, round(video_info.fps / stride)) if video_info.fps else 30)
 
     box_annotator = sv.BoxAnnotator(thickness=2)
     label_annotator = sv.LabelAnnotator(text_scale=0.45, text_thickness=1, text_padding=3)
@@ -590,119 +805,167 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
     frames_with_h = 0
 
     print(f"[COMBINED] Proyectando en plano 2D y renderizando en {video_output}...", flush=True)
-    with ThreadedOpenCVReader(video_path, max_frames=max_frames, stride=stride) as reader, sv.VideoSink(
-        str(video_output), video_info=out_info
-    ) as sink, open(proj_csv, mode="w", newline="", encoding="utf-8") as f_proj:
-        w_proj = csv.writer(f_proj)
-        w_proj.writerow([
-            "frame", "entity_type", "track_id", "class_id", "source",
-            "confidence", "det_x_px", "det_y_px", "pitch_x_m", "pitch_y_m", "homography_valid",
-        ])
+    sink = ThreadedVideoWriter(str(video_output), fps=out_fps, size=(vid_w + canvas_w, canvas_h))
+    try:
+        with (
+            ThreadedOpenCVReader(video_path, max_frames=max_frames, stride=stride) as reader,
+            open(proj_csv, mode="w", newline="", encoding="utf-8") as f_proj,
+        ):
+            w_proj = csv.writer(f_proj)
+            w_proj.writerow([
+                "frame", "entity_type", "track_id", "class_id", "source",
+                "confidence", "det_x_px", "det_y_px", "pitch_x_m", "pitch_y_m", "homography_valid",
+            ])
 
-        for frame_idx, frame in reader:
-            p_list = players_by_f.get(frame_idx, [])
-            b = ball_by_f.get(frame_idx)
-            h_mat = h_by_frame.get(frame_idx)
-            h_valid = h_mat is not None
-            if h_valid:
-                frames_with_h += 1
+            for frame_idx, frame in reader:
+                p_list = players_by_f.get(frame_idx, [])
+                b = ball_by_f.get(frame_idx)
+                h_p2f = h_p2f_by_frame.get(frame_idx)
+                vt_f2p = f2p_by_frame.get(frame_idx)
+                h_valid = vt_f2p is not None
+                if h_valid:
+                    frames_with_h += 1
 
-            panel = base_pitch.copy()
+                panel = base_pitch.copy()
 
-            # Proyectar jugadores (pies: cx, y2) al plano 2D
-            if h_valid and p_list:
-                feet_px = np.array([[p["cx"], p["foot_y"]] for p in p_list], dtype=np.float32)
-                pts_m = project_points(h_mat, feet_px)
-                for p, (xm, ym) in zip(p_list, pts_m):
-                    if not (np.isfinite(xm) and np.isfinite(ym)):
-                        continue
-                    projected_players += 1
-                    w_proj.writerow([
-                        frame_idx, "player", p["track_id"], p["class_id"], p["source"],
-                        f"{p['confidence']:.4f}", f"{p['cx']:.2f}", f"{p['foot_y']:.2f}",
-                        f"{xm:.2f}", f"{ym:.2f}", True,
-                    ])
-                    nx = float(np.clip(xm / length_m, 0.0, 1.0))
-                    ny = float(np.clip(ym / width_m, 0.0, 1.0))
-                    px = int(round(margin_x + nx * pitch_w))
-                    py = int(round(margin_top + ny * pitch_h))
-                    col = _color_for_player(p["class_id"], p["track_id"])
-                    cv2.circle(panel, (px, py), 7, col, -1, cv2.LINE_AA)
-                    cv2.circle(panel, (px, py), 7, (255, 255, 255), 1, cv2.LINE_AA)
-                    cv2.putText(panel, str(p["track_id"]), (px + 8, py + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (240, 240, 240), 1, cv2.LINE_AA)
+                # Proyectar jugadores (pies: cx, y2) al plano 2D
+                if vt_f2p is not None and p_list:
+                    feet_px = np.array([[p["cx"], p["foot_y"]] for p in p_list], dtype=np.float32)
+                    pts_m = vt_f2p.transform_points(feet_px) / 100.0
+                    for p, (xm, ym) in zip(p_list, pts_m):
+                        if not (np.isfinite(xm) and np.isfinite(ym)):
+                            continue
+                        projected_players += 1
+                        w_proj.writerow([
+                            frame_idx, "player", p["track_id"], p["class_id"], p["source"],
+                            f"{p['confidence']:.4f}", f"{p['cx']:.2f}", f"{p['foot_y']:.2f}",
+                            f"{xm:.2f}", f"{ym:.2f}", True,
+                        ])
+                        nx = float(np.clip(xm / length_m, 0.0, 1.0))
+                        ny = float(np.clip(ym / width_m, 0.0, 1.0))
+                        px = int(round(margin_x + nx * pitch_w))
+                        py = int(round(margin_top + ny * pitch_h))
+                        col = _color_for_player(p["class_id"], p["track_id"])
+                        cv2.circle(panel, (px, py), 7, col, -1, cv2.LINE_AA)
+                        cv2.circle(panel, (px, py), 7, (255, 255, 255), 1, cv2.LINE_AA)
+                        if p["track_id"] >= 0:
+                            cv2.putText(
+                                panel,
+                                str(p["track_id"]),
+                                (px + 8, py + 4),
+                                cv2.FONT_HERSHEY_SIMPLEX,
+                                0.38,
+                                (240, 240, 240),
+                                1,
+                                cv2.LINE_AA,
+                            )
 
-            # Proyectar balón al plano 2D (usando trayectoria aplanada en parábolas)
-            b_2d = ball_2d_by_f.get(frame_idx)
-            ball_status = "MISSING"
-            ball_hud_col = (0, 0, 255)
-            ball_drawn = False
-            if b_2d is not None:
-                ball_status = b_2d["source"]
-                ball_hud_col = (0, 200, 255) if ball_status == "aerial_proj" else (
-                    (0, 255, 0) if ball_status in ("observed", "rescued_low_conf") else (0, 220, 255)
+                # Proyectar balón al plano 2D (usando trayectoria aplanada en parábolas)
+                b_2d = ball_2d_by_f.get(frame_idx)
+                ball_status = "MISSING"
+                ball_hud_col = (0, 0, 255)
+                ball_drawn = False
+                if b_2d is not None:
+                    ball_status = b_2d["source"]
+                    ball_hud_col = (
+                        (0, 200, 255)
+                        if ball_status == "aerial_proj"
+                        else ((0, 255, 0) if ball_status in ("observed", "rescued_low_conf") else (0, 220, 255))
+                    )
+                    b_m: Optional[np.ndarray] = None
+                    if b_2d.get("pitch_m") is not None:
+                        b_m = np.array(b_2d["pitch_m"], dtype=np.float32)
+                    else:
+                        b_m = _project_px_to_m(vt_f2p, b_2d["cx"], b_2d["cy"])
+
+                    if b_m is not None:
+                        projected_balls += 1
+                        w_proj.writerow([
+                            frame_idx, "ball", 0, 0, b_2d["source"],
+                            f"{b_2d['confidence']:.4f}", f"{b_2d['cx']:.2f}", f"{b_2d['cy']:.2f}",
+                            f"{b_m[0]:.2f}", f"{b_m[1]:.2f}", h_valid,
+                        ])
+                        bx = int(round(margin_x + float(np.clip(b_m[0] / length_m, 0.0, 1.0)) * pitch_w))
+                        by = int(round(margin_top + float(np.clip(b_m[1] / width_m, 0.0, 1.0)) * pitch_h))
+                        ball_trail.append((bx, by))
+                        ball_drawn = True
+
+                for i in range(1, len(ball_trail)):
+                    alpha = i / len(ball_trail)
+                    cv2.line(
+                        panel,
+                        ball_trail[i - 1],
+                        ball_trail[i],
+                        (int(60 * alpha), int(210 * alpha), int(255 * alpha)),
+                        2,
+                        cv2.LINE_AA,
+                    )
+                if ball_trail and ball_drawn:
+                    z_norm = float(b_2d.get("z_norm", 0.0)) if b_2d is not None else 0.0
+                    radius = int(round(5 + 4 * z_norm))
+                    b_col = (0, 200, 255) if ball_status == "aerial_proj" else (255, 255, 255)
+                    cv2.circle(panel, ball_trail[-1], radius, b_col, -1, cv2.LINE_AA)
+                    cv2.circle(panel, ball_trail[-1], radius + 1, (0, 0, 0), 1, cv2.LINE_AA)
+
+                h_txt = "H: OK" if h_valid else "H: N/A"
+                cv2.putText(
+                    panel,
+                    f"Jugadores: {len(p_list)} | Balon: {ball_status} | {h_txt}",
+                    (15, 28),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.54,
+                    ball_hud_col,
+                    2,
+                    cv2.LINE_AA,
                 )
-                b_m = None
-                if b_2d.get("pitch_m") is not None:
-                    b_m = np.array(b_2d["pitch_m"], dtype=np.float32)
-                elif h_valid:
-                    cand_m = project_points(h_mat, np.array([[b_2d["cx"], b_2d["cy"]]], dtype=np.float32))[0]
-                    if np.all(np.isfinite(cand_m)):
-                        b_m = cand_m
+                cv2.putText(
+                    panel,
+                    "Plano 2D (105m x 68m)",
+                    (canvas_w - 190, 28),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.45,
+                    (180, 190, 200),
+                    1,
+                    cv2.LINE_AA,
+                )
 
-                if b_m is not None:
-                    projected_balls += 1
-                    w_proj.writerow([
-                        frame_idx, "ball", 0, 0, b_2d["source"],
-                        f"{b_2d['confidence']:.4f}", f"{b_2d['cx']:.2f}", f"{b_2d['cy']:.2f}",
-                        f"{b_m[0]:.2f}", f"{b_m[1]:.2f}", h_valid,
-                    ])
-                    bx = int(round(margin_x + float(np.clip(b_m[0] / length_m, 0.0, 1.0)) * pitch_w))
-                    by = int(round(margin_top + float(np.clip(b_m[1] / width_m, 0.0, 1.0)) * pitch_h))
-                    ball_trail.append((bx, by))
-                    ball_drawn = True
-
-            for i in range(1, len(ball_trail)):
-                alpha = i / len(ball_trail)
-                cv2.line(panel, ball_trail[i - 1], ball_trail[i], (int(60 * alpha), int(210 * alpha), int(255 * alpha)), 2, cv2.LINE_AA)
-            if ball_trail and ball_drawn:
-                z_norm = float(b_2d.get("z_norm", 0.0)) if b_2d is not None else 0.0
-                radius = int(round(5 + 4 * z_norm))
-                b_col = (0, 200, 255) if ball_status == "aerial_proj" else (255, 255, 255)
-                cv2.circle(panel, ball_trail[-1], radius, b_col, -1, cv2.LINE_AA)
-                cv2.circle(panel, ball_trail[-1], radius + 1, (0, 0, 0), 1, cv2.LINE_AA)
-
-            h_txt = "H: OK" if h_valid else "H: N/A"
-            cv2.putText(panel, f"Jugadores: {len(p_list)} | Balon: {ball_status} | {h_txt}", (15, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.54, ball_hud_col, 2, cv2.LINE_AA)
-            cv2.putText(panel, "Plano 2D (105m x 68m)", (canvas_w - 190, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (180, 190, 200), 1, cv2.LINE_AA)
-
-            left = _annotate_left_panel_sv(
-                frame=frame,
-                frame_idx=frame_idx,
-                players=p_list,
-                ball=b,
-                box_annotator=box_annotator,
-                label_annotator=label_annotator,
-                h_matrix=h_mat,
-                specs=specs,
-                edges=edges,
-                vid_w=vid_w,
-                vid_h=vid_h,
-            )
-            sink.write_frame(np.hstack([left, panel]))
+                left = _annotate_left_panel_sv(
+                    frame=frame,
+                    frame_idx=frame_idx,
+                    players=p_list,
+                    ball=b,
+                    box_annotator=box_annotator,
+                    label_annotator=label_annotator,
+                    h_p2f=h_p2f,
+                    wireframe_lines=wireframe_lines,
+                    vid_w=vid_w,
+                    vid_h=vid_h,
+                )
+                sink.write_frame(np.hstack([left, panel]))
+    finally:
+        sink.close()
 
     elapsed_total = time.perf_counter() - start_t
     return {
         "video_2d_combined": str(video_output),
         "csv_projections_2d": str(proj_csv),
-        "csv_homography": str(homo_csv),
-        "processed_frames": len(frames_data),
+        "csv_ball_raw": str(ball_raw_csv),
+        "csv_ball_clean": ball_pp_metrics.get("csv_clean"),
+        "csv_player_raw": str(player_raw_csv),
+        "csv_player_clean": player_pp_metrics.get("csv_clean"),
+        "csv_homography_metrics": str(homo_metrics_csv),
+        "csv_homography_corrected": str(homo_corr_csv),
+        "processed_frames": processed_frames,
+        "yolo_eval_frames_homography": yolo_eval_frames,
+        "valid_homographies": valid_homographies,
+        "ema_resets": ema_resets,
         "frames_with_valid_homography": frames_with_h,
         "projected_players": projected_players,
         "projected_balls": projected_balls,
         "ball_postprocess": ball_pp_metrics,
         "player_postprocess": player_pp_metrics,
         "elapsed_s": round(elapsed_total, 2),
-        "fps": round(len(frames_data) / elapsed_total, 2) if elapsed_total > 0 else 0.0,
+        "fps": round(processed_frames / elapsed_total, 2) if elapsed_total > 0 else 0.0,
     }
 
 
@@ -710,6 +973,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Pipeline combinado 2D (ball + player + homography)")
     parser.add_argument("--config", required=True, help="Ruta al YAML (pt.yaml, engine.yaml, openvino.yaml)")
     parser.add_argument("--video", default=None, help="Override ruta del video")
+    parser.add_argument("--ball-model", default=None, help="Override modelo de balón")
+    parser.add_argument("--player-model", default=None, help="Override modelo de jugadores")
+    parser.add_argument("--homography-model", default=None, help="Override modelo de homografía")
     parser.add_argument("--output-dir", default=None, help="Override directorio de salida")
     parser.add_argument("--max-frames", type=int, default=None, help="Límite de frames (-1 para todo)")
     parser.add_argument("--frame-stride", "--stride", dest="frame_stride", type=int, default=None, help="Cada N frames")
@@ -724,6 +990,9 @@ def main() -> None:
         max_frames_override=args.max_frames,
         device_override=args.device,
         frame_stride_override=args.frame_stride,
+        ball_model_override=args.ball_model,
+        player_model_override=args.player_model,
+        homography_model_override=args.homography_model,
     )
     metrics = run_combined_2d_pipeline(cfg)
     metrics_path = Path(cfg["task_output_dir"]) / "metrics.json"

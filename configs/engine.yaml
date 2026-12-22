@@ -22,6 +22,8 @@ inference:
 
 ball:
   class_id: 0
+  imgsz: 1280
+  conf: 0.20                # Umbral propio de balón (bajo para que el postproceso rescate)
   run_postprocess: true
   postprocess:
     high_conf: 0.45
@@ -39,7 +41,8 @@ ball:
 player:
   classes: [1, 2, 3]        # 1: goalkeeper, 2: player, 3: referee (excluye 0: ball)
   exclude_classes: [0]
-  conf: 0.20
+  imgsz: 1280
+  conf: 0.20                # Umbral propio de jugadores
   run_postprocess: true
   postprocess:
     high_conf: 0.45
@@ -59,6 +62,8 @@ player:
     render_video: true
 
 homography:
+  method: "ptz"             # "ptz" (estabilizado 3/4 DoF) | "ransac" (legacy 8 DoF)
+  imgsz: 1280
   conf: 0.5
   kpt_conf: 0.5
   yolo_stride: 3
@@ -70,3 +75,28 @@ homography:
   pass2_secondary_thresh_px: 6.0
   max_ema_alpha: 0.45
   max_consecutive_misses: 15
+  shot_cut:
+    hist_diff_thresh: 0.42
+    mad_thresh: 24.0
+    min_segment_frames: 12
+    min_grass_ratio: 0.22
+    min_valid_kpt_rate: 0.25
+  ptz:
+    calib_max_frames: 45
+    loss: "soft_l1"
+    f_scale_px: 6.0
+    allow_roll: true
+    max_roll_deg: 2.0
+  line_refinement:
+    enabled: true
+    weight: 0.35
+    max_dist_px: 35.0
+  temporal:
+    lk_enabled: true
+    smoother: "savgol"      # "savgol" | "rts"
+    savgol_window: 15
+    savgol_polyorder: 2
+  debug:
+    enabled: false
+    compare_with_legacy: false
+    export_comparison_video: false
