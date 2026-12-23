@@ -422,6 +422,29 @@ def optimize_frame_ptz(
     f_f64 = frame_pts.astype(np.float64)
     w_kpt = np.sqrt(np.clip(confs.astype(np.float64), 0.2, 1.0))
 
+    # Gating espacial previo contra warm-start: descarta alucinaciones masivas de YOLO (ej. 300-500px)
+    # antes de que entren al optimizador y distorsionen pan/focal.
+    if prev_params is not None and prev_params.valid and len(p_f64) >= 3 and cfg.gating_radius_px > 0.0:
+        pred_xy, pred_ok = project_pitch_ptz(
+            p_f64,
+            cam_pos_cm,
+            prev_params.pan_deg,
+            prev_params.tilt_deg,
+            prev_params.focal_px,
+            fw,
+            fh,
+            prev_params.roll_deg if cfg.allow_roll else 0.0,
+        )
+        gate_ok = np.zeros(len(p_f64), dtype=bool)
+        if np.any(pred_ok):
+            dists = np.linalg.norm(pred_xy[pred_ok] - f_f64[pred_ok], axis=1)
+            idx_ok = np.flatnonzero(pred_ok)
+            gate_ok[idx_ok[dists <= cfg.gating_radius_px]] = True
+        if int(gate_ok.sum()) >= 3:
+            p_f64 = p_f64[gate_ok]
+            f_f64 = f_f64[gate_ok]
+            w_kpt = w_kpt[gate_ok]
+
     line_w = float(line_cfg.weight) if (use_lines and line_cfg is not None) else 0.0
     max_line_d = float(line_cfg.max_dist_px) if (use_lines and line_cfg is not None) else 35.0
     dm_sx = float(dist_map.shape[1]) / float(max(fw, 1)) if dist_map is not None else 1.0

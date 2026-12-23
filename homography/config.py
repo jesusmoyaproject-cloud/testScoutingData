@@ -37,7 +37,7 @@ class PTZConfig:
     cam_bounds_high_cm: tuple[float, float, float] = (14500.0, 22000.0, 6500.0)
 
     # Optimización por frame (Pasada 2)
-    loss: Literal["soft_l1", "huber", "linear"] = "soft_l1"
+    loss: Literal["soft_l1", "huber", "cauchy", "arctan", "linear"] = "cauchy"
     f_scale_px: float = 5.0
     allow_roll: bool = False
     max_roll_deg: float = 2.0
@@ -50,7 +50,8 @@ class PTZConfig:
     max_reproj_err_px: float = 20.0
     zoom_jump_ratio_thresh: float = 0.15
     calib_trim_err_px: float = 12.0
-    outlier_kpt_thresh_px: float = 22.0
+    outlier_kpt_thresh_px: float = 20.0
+    gating_radius_px: float = 85.0
     focal_reg_weight: float = 0.25
     tilt_reg_weight: float = 4.0
 
@@ -164,7 +165,7 @@ class HomographyConfig:
             default_cam_pos_cm=tuple(float(v) for v in ptz_raw.get("default_cam_pos_cm", (5250.0, 11300.0, 1800.0))),  # type: ignore[arg-type]
             cam_bounds_low_cm=tuple(float(v) for v in ptz_raw.get("cam_bounds_low_cm", (-4000.0, 7200.0, 400.0))),  # type: ignore[arg-type]
             cam_bounds_high_cm=tuple(float(v) for v in ptz_raw.get("cam_bounds_high_cm", (14500.0, 22000.0, 6500.0))),  # type: ignore[arg-type]
-            loss=str(ptz_raw.get("loss", "soft_l1")),  # type: ignore[arg-type]
+            loss=str(ptz_raw.get("loss", "cauchy")),  # type: ignore[arg-type]
             f_scale_px=float(ptz_raw.get("f_scale_px", 5.0)),
             allow_roll=bool(ptz_raw.get("allow_roll", False)),
             max_roll_deg=float(ptz_raw.get("max_roll_deg", 2.0)),
@@ -177,7 +178,8 @@ class HomographyConfig:
             max_reproj_err_px=float(ptz_raw.get("max_reproj_err_px", 20.0)),
             zoom_jump_ratio_thresh=float(ptz_raw.get("zoom_jump_ratio_thresh", 0.15)),
             calib_trim_err_px=float(ptz_raw.get("calib_trim_err_px", 12.0)),
-            outlier_kpt_thresh_px=float(ptz_raw.get("outlier_kpt_thresh_px", 22.0)),
+            outlier_kpt_thresh_px=float(ptz_raw.get("outlier_kpt_thresh_px", 20.0)),
+            gating_radius_px=float(ptz_raw.get("gating_radius_px", 85.0)),
             focal_reg_weight=float(ptz_raw.get("focal_reg_weight", 0.25)),
             tilt_reg_weight=float(ptz_raw.get("tilt_reg_weight", 4.0)),
         )

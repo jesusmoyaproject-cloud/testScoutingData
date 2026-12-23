@@ -83,10 +83,11 @@ homography:
     min_valid_kpt_rate: 0.25
   ptz:
     calib_max_frames: 45
-    loss: "soft_l1"
+    loss: "cauchy"
     f_scale_px: 5.0
     allow_roll: false
     max_roll_deg: 2.0
+    gating_radius_px: 85.0
     focal_reg_weight: 0.25
     tilt_reg_weight: 4.0
   line_refinement:
