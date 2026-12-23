@@ -50,46 +50,35 @@ from homography.stabilizer import OpticalFlowEMAStabilizer
 from player.postprocess import run_player_postprocess
 
 
-def _draw_pitch_2d(
-    canvas_w: int,
-    canvas_h: int,
+def _draw_pitch_lines_2d(
+    img: np.ndarray,
     margin_x: int,
     margin_top: int,
-    margin_bot: int,
+    pitch_w: int,
+    pitch_h: int,
     pitch_cfg: SoccerPitchConfiguration,
-) -> np.ndarray:
-    """Dibuja una cancha 2D a escala métrica exacta FIFA (105m x 68m)."""
-    img = np.full((canvas_h, canvas_w, 3), (26, 72, 30), dtype=np.uint8)
+    line_col: tuple[int, int, int] = (165, 165, 165),
+    thickness: int = 1,
+) -> None:
+    """Dibuja únicamente las líneas FIFA sobre un lienzo 2D existente."""
     length_m = pitch_cfg.length / 100.0
     width_m = pitch_cfg.width / 100.0
-    pw = canvas_w - 2 * margin_x
-    ph = canvas_h - margin_top - margin_bot
-    sx = pw / length_m
-    sy = ph / width_m
+    sx = pitch_w / length_m
+    sy = pitch_h / width_m
 
     def to_px(xm: float, ym: float) -> tuple[int, int]:
         return (int(round(margin_x + xm * sx)), int(round(margin_top + ym * sy)))
 
-    # Franjas de césped
-    num_stripes = 10
-    stripe_w = pw / num_stripes
-    for i in range(num_stripes):
-        if i % 2 == 0:
-            x1 = int(round(margin_x + i * stripe_w))
-            x2 = int(round(margin_x + (i + 1) * stripe_w))
-            cv2.rectangle(img, (x1, margin_top), (x2, margin_top + ph), (32, 86, 36), -1)
-
-    line_col = (225, 238, 225)
     # Contorno y línea media
-    cv2.rectangle(img, to_px(0.0, 0.0), to_px(length_m, width_m), line_col, 2)
-    cv2.line(img, to_px(length_m / 2.0, 0.0), to_px(length_m / 2.0, width_m), line_col, 2)
+    cv2.rectangle(img, to_px(0.0, 0.0), to_px(length_m, width_m), line_col, thickness, cv2.LINE_AA)
+    cv2.line(img, to_px(length_m / 2.0, 0.0), to_px(length_m / 2.0, width_m), line_col, thickness, cv2.LINE_AA)
 
     # Círculo central y punto central
     center_px = to_px(length_m / 2.0, width_m / 2.0)
     r_px_x = int(round((pitch_cfg.centre_circle_radius / 100.0) * sx))
     r_px_y = int(round((pitch_cfg.centre_circle_radius / 100.0) * sy))
-    cv2.ellipse(img, center_px, (r_px_x, r_px_y), 0, 0, 360, line_col, 2, cv2.LINE_AA)
-    cv2.circle(img, center_px, 3, line_col, -1)
+    cv2.ellipse(img, center_px, (r_px_x, r_px_y), 0, 0, 360, line_col, thickness, cv2.LINE_AA)
+    cv2.circle(img, center_px, 2, line_col, -1, cv2.LINE_AA)
 
     # Áreas grandes, áreas chicas, puntos penales y arcos D
     pb_l = pitch_cfg.penalty_box_length / 100.0
@@ -99,17 +88,17 @@ def _draw_pitch_2d(
     ps_d = pitch_cfg.penalty_spot_distance / 100.0
     r_m = pitch_cfg.centre_circle_radius / 100.0
 
-    cv2.rectangle(img, to_px(0.0, (width_m - pb_w) / 2.0), to_px(pb_l, (width_m + pb_w) / 2.0), line_col, 2)
-    cv2.rectangle(img, to_px(length_m - pb_l, (width_m - pb_w) / 2.0), to_px(length_m, (width_m + pb_w) / 2.0), line_col, 2)
-    cv2.rectangle(img, to_px(0.0, (width_m - gb_w) / 2.0), to_px(gb_l, (width_m + gb_w) / 2.0), line_col, 2)
-    cv2.rectangle(img, to_px(length_m - gb_l, (width_m - gb_w) / 2.0), to_px(length_m, (width_m + gb_w) / 2.0), line_col, 2)
-    cv2.circle(img, to_px(ps_d, width_m / 2.0), 3, line_col, -1)
-    cv2.circle(img, to_px(length_m - ps_d, width_m / 2.0), 3, line_col, -1)
+    cv2.rectangle(img, to_px(0.0, (width_m - pb_w) / 2.0), to_px(pb_l, (width_m + pb_w) / 2.0), line_col, thickness, cv2.LINE_AA)
+    cv2.rectangle(img, to_px(length_m - pb_l, (width_m - pb_w) / 2.0), to_px(length_m, (width_m + pb_w) / 2.0), line_col, thickness, cv2.LINE_AA)
+    cv2.rectangle(img, to_px(0.0, (width_m - gb_w) / 2.0), to_px(gb_l, (width_m + gb_w) / 2.0), line_col, thickness, cv2.LINE_AA)
+    cv2.rectangle(img, to_px(length_m - gb_l, (width_m - gb_w) / 2.0), to_px(length_m, (width_m + gb_w) / 2.0), line_col, thickness, cv2.LINE_AA)
+    cv2.circle(img, to_px(ps_d, width_m / 2.0), 2, line_col, -1, cv2.LINE_AA)
+    cv2.circle(img, to_px(length_m - ps_d, width_m / 2.0), 2, line_col, -1, cv2.LINE_AA)
 
     d_diff = pb_l - ps_d
     if 0.0 < d_diff < r_m:
         ang_deg = float(np.degrees(np.arccos(d_diff / r_m)))
-        cv2.ellipse(img, to_px(ps_d, width_m / 2.0), (r_px_x, r_px_y), 0, -ang_deg, ang_deg, line_col, 2, cv2.LINE_AA)
+        cv2.ellipse(img, to_px(ps_d, width_m / 2.0), (r_px_x, r_px_y), 0, -ang_deg, ang_deg, line_col, thickness, cv2.LINE_AA)
         cv2.ellipse(
             img,
             to_px(length_m - ps_d, width_m / 2.0),
@@ -118,12 +107,32 @@ def _draw_pitch_2d(
             180.0 - ang_deg,
             180.0 + ang_deg,
             line_col,
-            2,
+            thickness,
             cv2.LINE_AA,
         )
 
-    # Barra superior HUD
-    cv2.rectangle(img, (0, 0), (canvas_w, margin_top - 10), (16, 20, 24), -1)
+
+def _draw_pitch_2d(
+    canvas_w: int,
+    canvas_h: int,
+    margin_x: int,
+    margin_top: int,
+    margin_bot: int,
+    pitch_cfg: SoccerPitchConfiguration,
+) -> np.ndarray:
+    """Dibuja una cancha 2D estilo táctico limpio (fondo blanco, líneas grises FIFA 105m x 68m)."""
+    img = np.full((canvas_h, canvas_w, 3), (255, 255, 255), dtype=np.uint8)
+    pw = canvas_w - 2 * margin_x
+    ph = canvas_h - margin_top - margin_bot
+
+    # Interior de cancha blanco ligeramente cálido
+    cv2.rectangle(img, (margin_x, margin_top), (margin_x + pw, margin_top + ph), (251, 252, 250), -1)
+
+    _draw_pitch_lines_2d(img, margin_x, margin_top, pw, ph, pitch_cfg, line_col=(165, 165, 165), thickness=1)
+
+    # Barra superior HUD clara y minimalista
+    cv2.rectangle(img, (0, 0), (canvas_w, margin_top - 10), (246, 247, 249), -1)
+    cv2.line(img, (0, margin_top - 10), (canvas_w, margin_top - 10), (220, 222, 226), 1)
     return img
 
 
@@ -449,6 +458,7 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
     proj_csv = combined_dir / "projections_2d.csv"
 
     h_p2f_by_frame: dict[int, Optional[np.ndarray]] = {}
+    kpt_dets_by_frame: dict[int, FrameKeypointDetections] = {}
     ptz_frames: list[np.ndarray] = []
     ptz_frame_indices: list[int] = []
     ptz_kpt_dets: list[Optional[FrameKeypointDetections]] = []
@@ -543,14 +553,14 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                     mask = conf_all > kpt_conf_thresh if len(xy_all) > 0 else np.zeros((0,), dtype=bool)
                     if mask.any():
                         det_idx = np.flatnonzero(mask)
-                        ptz_kpt_dets.append(
-                            FrameKeypointDetections(
-                                pitch_pts=MODEL_VERTICES[det_idx],
-                                frame_pts=xy_all[det_idx],
-                                confs=conf_all[det_idx],
-                                labels=[MODEL_KEYPOINT_LABELS[i] for i in det_idx],
-                            )
+                        det_obj = FrameKeypointDetections(
+                            pitch_pts=MODEL_VERTICES[det_idx],
+                            frame_pts=xy_all[det_idx],
+                            confs=conf_all[det_idx],
+                            labels=[MODEL_KEYPOINT_LABELS[i] for i in det_idx],
                         )
+                        ptz_kpt_dets.append(det_obj)
+                        kpt_dets_by_frame[frame_idx] = det_obj
                     else:
                         ptz_kpt_dets.append(
                             FrameKeypointDetections(
@@ -589,6 +599,12 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                     pitch_pts = MODEL_VERTICES[det_idx]
                     confs = conf_all[det_idx]
                     labels = [MODEL_KEYPOINT_LABELS[i] for i in det_idx]
+                    kpt_dets_by_frame[frame_idx] = FrameKeypointDetections(
+                        pitch_pts=pitch_pts,
+                        frame_pts=frame_pts,
+                        confs=confs,
+                        labels=labels,
+                    )
 
                     use_gate = (
                         stabilizer.h_ema is not None
@@ -833,6 +849,8 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                 "confidence", "det_x_px", "det_y_px", "pitch_x_m", "pitch_y_m", "homography_valid",
             ])
 
+            last_kpt_det: Optional[FrameKeypointDetections] = None
+            last_kpt_frame: int = -999
             for frame_idx, frame in reader:
                 p_list = players_by_f.get(frame_idx, [])
                 b = ball_by_f.get(frame_idx)
@@ -842,9 +860,67 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                 if h_valid:
                     frames_with_h += 1
 
+                if frame_idx in kpt_dets_by_frame:
+                    last_kpt_det = kpt_dets_by_frame[frame_idx]
+                    last_kpt_frame = frame_idx
+
                 panel = base_pitch.copy()
 
-                # Proyectar jugadores (pies: cx, y2) al plano 2D
+                # Sombreado suave del campo de visión (FOV) de la cámara sobre la cancha 2D
+                if vt_f2p is not None:
+                    fov_corners_px = np.array(
+                        [[0.0, 0.08 * fh], [float(fw), 0.08 * fh], [float(fw), float(fh)], [0.0, float(fh)]],
+                        dtype=np.float32,
+                    )
+                    fov_m = vt_f2p.transform_points(fov_corners_px) / 100.0
+                    if np.all(np.isfinite(fov_m)):
+                        poly_pts = []
+                        for xm_c, ym_c in fov_m:
+                            cx_p = int(round(margin_x + float(np.clip(xm_c / length_m, 0.0, 1.0)) * pitch_w))
+                            cy_p = int(round(margin_top + float(np.clip(ym_c / width_m, 0.0, 1.0)) * pitch_h))
+                            poly_pts.append([cx_p, cy_p])
+                        overlay = panel.copy()
+                        cv2.fillPoly(overlay, [np.array(poly_pts, dtype=np.int32)], (236, 239, 233))
+                        cv2.addWeighted(overlay, 0.55, panel, 0.45, 0.0, panel)
+                        _draw_pitch_lines_2d(panel, margin_x, margin_top, pitch_w, pitch_h, CONFIG, line_col=(165, 165, 165), thickness=1)
+
+                # Pintar keypoints en la cancha 2D: posición REAL (azul/cian) vs. posición DETECTADA (magenta)
+                for vx_cm, vy_cm in MODEL_VERTICES:
+                    rx_p = int(round(margin_x + float(np.clip((vx_cm / 100.0) / length_m, 0.0, 1.0)) * pitch_w))
+                    ry_p = int(round(margin_top + float(np.clip((vy_cm / 100.0) / width_m, 0.0, 1.0)) * pitch_h))
+                    cv2.circle(panel, (rx_p, ry_p), 3, (205, 175, 120), 1, cv2.LINE_AA)
+
+                if vt_f2p is not None and last_kpt_det is not None and (frame_idx - last_kpt_frame) <= max(homo_yolo_stride * 2, 6):
+                    det_cm_2d = vt_f2p.transform_points(last_kpt_det.frame_pts)
+                    for i_k, kpt_lbl in enumerate(last_kpt_det.labels):
+                        rx_m, ry_m = float(last_kpt_det.pitch_pts[i_k, 0]) / 100.0, float(last_kpt_det.pitch_pts[i_k, 1]) / 100.0
+                        dx_m, dy_m = float(det_cm_2d[i_k, 0]) / 100.0, float(det_cm_2d[i_k, 1]) / 100.0
+                        if not (np.isfinite(dx_m) and np.isfinite(dy_m)):
+                            continue
+                        rx_p = int(round(margin_x + float(np.clip(rx_m / length_m, 0.0, 1.0)) * pitch_w))
+                        ry_p = int(round(margin_top + float(np.clip(ry_m / width_m, 0.0, 1.0)) * pitch_h))
+                        dx_p = int(round(margin_x + float(np.clip(dx_m / length_m, -0.05, 1.05)) * pitch_w))
+                        dy_p = int(round(margin_top + float(np.clip(dy_m / width_m, -0.05, 1.05)) * pitch_h))
+                        # Línea de error entre posición real y posición detectada proyectada
+                        cv2.line(panel, (rx_p, ry_p), (dx_p, dy_p), (150, 120, 210), 1, cv2.LINE_AA)
+                        # Posición REAL del keypoint (cian/azul)
+                        cv2.circle(panel, (rx_p, ry_p), 4, (210, 155, 0), -1, cv2.LINE_AA)
+                        cv2.circle(panel, (rx_p, ry_p), 4, (60, 60, 60), 1, cv2.LINE_AA)
+                        # Posición DETECTADA proyectada (magenta)
+                        cv2.circle(panel, (dx_p, dy_p), 4, (110, 25, 220), -1, cv2.LINE_AA)
+                        cv2.circle(panel, (dx_p, dy_p), 4, (40, 40, 40), 1, cv2.LINE_AA)
+                        cv2.putText(
+                            panel,
+                            kpt_lbl,
+                            (dx_p + 5, dy_p - 4),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.32,
+                            (95, 25, 165),
+                            1,
+                            cv2.LINE_AA,
+                        )
+
+                # Proyectar jugadores (pies: cx, y2) al plano 2D (estilo circular limpio con dorsal/ID centrado)
                 if vt_f2p is not None and p_list:
                     feet_px = np.array([[p["cx"], p["foot_y"]] for p in p_list], dtype=np.float32)
                     pts_m = vt_f2p.transform_points(feet_px) / 100.0
@@ -862,16 +938,21 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                         px = int(round(margin_x + nx * pitch_w))
                         py = int(round(margin_top + ny * pitch_h))
                         col = _color_for_player(p["class_id"], p["track_id"])
-                        cv2.circle(panel, (px, py), 7, col, -1, cv2.LINE_AA)
-                        cv2.circle(panel, (px, py), 7, (255, 255, 255), 1, cv2.LINE_AA)
+                        cv2.circle(panel, (px, py), 9, col, -1, cv2.LINE_AA)
+                        cv2.circle(panel, (px, py), 9, (50, 50, 50), 1, cv2.LINE_AA)
                         if p["track_id"] >= 0:
+                            tid_str = str(p["track_id"])
+                            (tw, th), _ = cv2.getTextSize(tid_str, cv2.FONT_HERSHEY_SIMPLEX, 0.34, 1)
+                            # Elegir texto oscuro o blanco según luminancia del círculo
+                            lum = 0.114 * col[0] + 0.587 * col[1] + 0.299 * col[2]
+                            txt_col = (25, 25, 25) if lum > 155 else (255, 255, 255)
                             cv2.putText(
                                 panel,
-                                str(p["track_id"]),
-                                (px + 8, py + 4),
+                                tid_str,
+                                (px - tw // 2, py + th // 2),
                                 cv2.FONT_HERSHEY_SIMPLEX,
-                                0.38,
-                                (240, 240, 240),
+                                0.34,
+                                txt_col,
                                 1,
                                 cv2.LINE_AA,
                             )
@@ -918,29 +999,34 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                     )
                 if ball_trail and ball_drawn:
                     z_norm = float(b_2d.get("z_norm", 0.0)) if b_2d is not None else 0.0
-                    radius = int(round(5 + 4 * z_norm))
-                    b_col = (0, 200, 255) if ball_status == "aerial_proj" else (255, 255, 255)
+                    radius = int(round(5 + 3 * z_norm))
+                    b_col = (0, 165, 255) if ball_status == "aerial_proj" else (30, 30, 30)
                     cv2.circle(panel, ball_trail[-1], radius, b_col, -1, cv2.LINE_AA)
-                    cv2.circle(panel, ball_trail[-1], radius + 1, (0, 0, 0), 1, cv2.LINE_AA)
+                    cv2.circle(panel, ball_trail[-1], radius + 1, (255, 255, 255), 1, cv2.LINE_AA)
 
                 h_txt = "H: OK" if h_valid else "H: N/A"
                 cv2.putText(
                     panel,
                     f"Jugadores: {len(p_list)} | Balon: {ball_status} | {h_txt}",
-                    (15, 28),
+                    (14, 27),
                     cv2.FONT_HERSHEY_SIMPLEX,
-                    0.54,
-                    ball_hud_col,
-                    2,
+                    0.48,
+                    (40, 45, 52),
+                    1,
                     cv2.LINE_AA,
                 )
+                # Leyenda compacta de keypoints en el encabezado
+                cv2.circle(panel, (canvas_w - 235, 22), 4, (210, 155, 0), -1, cv2.LINE_AA)
+                cv2.putText(panel, "KPT Real", (canvas_w - 226, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (55, 60, 68), 1, cv2.LINE_AA)
+                cv2.circle(panel, (canvas_w - 150, 22), 4, (110, 25, 220), -1, cv2.LINE_AA)
+                cv2.putText(panel, "KPT Det", (canvas_w - 141, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (55, 60, 68), 1, cv2.LINE_AA)
                 cv2.putText(
                     panel,
-                    "Plano 2D (105m x 68m)",
-                    (canvas_w - 190, 28),
+                    "105x68m",
+                    (canvas_w - 72, 26),
                     cv2.FONT_HERSHEY_SIMPLEX,
-                    0.45,
-                    (180, 190, 200),
+                    0.38,
+                    (120, 125, 132),
                     1,
                     cv2.LINE_AA,
                 )

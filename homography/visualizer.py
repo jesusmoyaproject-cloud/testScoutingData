@@ -73,11 +73,11 @@ def draw_projected_spots(image: np.ndarray, m: np.ndarray, color, radius: int) -
 
 def draw_pitch(
     config: SoccerPitchConfiguration,
-    background_color: sv.Color = sv.Color(34, 139, 34),
-    line_color: sv.Color = sv.Color.WHITE,
+    background_color: sv.Color = sv.Color(255, 255, 255),
+    line_color: sv.Color = sv.Color(165, 165, 165),
     padding: int = 50,
-    line_thickness: int = 4,
-    point_radius: int = 8,
+    line_thickness: int = 2,
+    point_radius: int = 5,
     scale: float = 0.1,
 ) -> np.ndarray:
     w = int(config.length * scale) + 2 * padding
@@ -151,6 +151,7 @@ class PitchPanelRenderer:
         frame: Optional[np.ndarray] = None,
         frame_to_pitch: Optional[ViewTransformer] = None,
         detected_frame_pts: Optional[np.ndarray] = None,
+        detected_real_pitch_pts: Optional[np.ndarray] = None,
     ) -> np.ndarray:
         pitch = self.base_pitch.copy()
         if frame is not None and frame_to_pitch is not None:
@@ -169,27 +170,31 @@ class PitchPanelRenderer:
                 flags=cv2.INTER_NEAREST,
             )
             if cv2.countNonZero(mask_u8) > 0:
-                warped = cv2.warpPerspective(frame, m, (self.pw, self.ph), flags=cv2.INTER_LINEAR)
                 x, y, rw, rh = cv2.boundingRect(mask_u8)
                 roi_mask_u8 = mask_u8[y:y + rh, x:x + rw]
                 roi_pitch = pitch[y:y + rh, x:x + rw]
-                blended = cv2.addWeighted(warped[y:y + rh, x:x + rw], 0.75, roi_pitch, 0.25, 0)
+                fov_tint = np.full_like(roi_pitch, (236, 239, 233))
+                blended = cv2.addWeighted(fov_tint, 0.55, roi_pitch, 0.45, 0)
                 cv2.copyTo(blended, roi_mask_u8, roi_pitch)
-                cv2.copyTo(self._white_canvas[y:y + rh, x:x + rw], self._lines_mask_u8[y:y + rh, x:x + rw], roi_pitch)
-                contours, _ = cv2.findContours(
-                    roi_mask_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE, offset=(x, y)
-                )
-                cv2.drawContours(pitch, contours, -1, OBSERVED_COLOR, 3, cv2.LINE_AA)
+                draw_projected_polylines(pitch, self.polylines, self.s, (165, 165, 165), 2)
 
+        # Posiciones REALES de todos los keypoints FIFA (azul/cian)
         draw_points_on_pitch(
-            self.all_vertices, sv.Color.from_hex("#00BFFF"), sv.Color.BLACK,
+            self.all_vertices, sv.Color.from_hex("#009BD6"), sv.Color(60, 60, 60),
             6, 1, pitch, self.padding, self.scale,
         )
+        # Posiciones DETECTADAS proyectadas (magenta) + segmento de error contra posición real
         if frame_to_pitch is not None and detected_frame_pts is not None and len(detected_frame_pts) > 0:
+            det_pitch = frame_to_pitch.transform_points(detected_frame_pts)
+            if detected_real_pitch_pts is not None and len(detected_real_pitch_pts) == len(det_pitch):
+                for (rx, ry), (dx, dy) in zip(detected_real_pitch_pts, det_pitch):
+                    p_r = (int(round(rx * self.scale)) + self.padding, int(round(ry * self.scale)) + self.padding)
+                    p_d = (int(round(dx * self.scale)) + self.padding, int(round(dy * self.scale)) + self.padding)
+                    cv2.line(pitch, p_r, p_d, (150, 120, 210), 2, cv2.LINE_AA)
             draw_points_on_pitch(
-                frame_to_pitch.transform_points(detected_frame_pts),
-                sv.Color.from_hex("#FF1493"), sv.Color.BLACK,
-                8, 2, pitch, self.padding, self.scale,
+                det_pitch,
+                sv.Color.from_hex("#DC196E"), sv.Color(40, 40, 40),
+                7, 1, pitch, self.padding, self.scale,
             )
         if (self.pw, self.ph) == self.panel_size:
             return pitch

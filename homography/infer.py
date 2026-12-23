@@ -407,6 +407,7 @@ def _run_homography_ptz_offline(cfg: dict[str, Any], h_cfg: HomographyConfig) ->
                         frame=frame,
                         frame_to_pitch=frame_to_pitch,
                         detected_frame_pts=vis_pts,
+                        detected_real_pitch_pts=det.pitch_pts if (det is not None and len(det.pitch_pts) > 0) else None,
                     )
                     right_panel = annotate_video_frame(
                         frame=frame,
