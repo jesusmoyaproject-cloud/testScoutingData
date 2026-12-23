@@ -527,7 +527,13 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
 
             # 3) Homography
             if use_ptz:
-                ptz_frames.append(frame)
+                # Almacenar copia reducida (<=640px ancho) para evitar consumo excesivo de RAM en videos largos
+                if fw > 640:
+                    ptz_w = 640
+                    ptz_h = max(32, int(round(fh * (640.0 / float(fw)))))
+                    ptz_frames.append(cv2.resize(frame, (ptz_w, ptz_h), interpolation=cv2.INTER_AREA))
+                else:
+                    ptz_frames.append(frame)
                 ptz_frame_indices.append(frame_idx)
                 ptz_player_boxes.append(frame_p_boxes)
                 if processed_frames % homo_yolo_stride == 0:
@@ -690,7 +696,17 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
             detections_by_frame=ptz_kpt_dets,
             cfg=h_cfg,
             player_bboxes_by_frame=ptz_player_boxes,
+            frame_size=(fw, fh),
         )
+        n_valid_ptz = sum(1 for hm in ptz_res.h_matrices if hm is not None)
+        print(
+            f"[COMBINED][PTZ] Segmentos={len(ptz_res.segments)} | "
+            f"Cámara principal={int(ptz_res.is_main_frame.sum())}/{len(ptz_frames)} | "
+            f"cam_pos_cm={[round(float(v), 1) for v in ptz_res.cam_pos_cm]} | "
+            f"calib_rmse_px={ptz_res.calib_rmse_px:.2f} | H válidas={n_valid_ptz}/{len(ptz_frames)}",
+            flush=True,
+        )
+        ptz_frames.clear()
         with (
             open(homo_metrics_csv, mode="a", newline="", encoding="utf-8") as f_h_metrics,
             open(homo_corr_csv, mode="a", newline="", encoding="utf-8") as f_h_corr,

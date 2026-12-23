@@ -36,10 +36,15 @@ class PTZCalibrationResult:
 
 def build_ptz_rotation(pan_deg: float, tilt_deg: float, roll_deg: float = 0.0) -> np.ndarray:
     """
-    Construye R (3x3) mundo -> cámara.
+    Construye R (3x3) mundo -> cámara para cámara broadcast en el lateral cercano (Yc > 6800).
 
-    Mundo: +X derecha del campo, +Y hacia abajo en plantilla 2D, +Z hacia arriba.
-    pan=0 mira hacia +Y; tilt>0 inclina hacia abajo (-Z); roll gira sobre el eje óptico.
+    Convención FIFA (pitch_config.py):
+      - +X: izquierda -> derecha del campo (0 .. 10500 cm) -> +u en imagen.
+      - Y=0: banda superior (lejana en imagen); Y=6800: banda inferior (cercana a cámara).
+      - +Z: altura sobre el césped (cámara en Zc > 0).
+    pan=0 mira hacia -Y (desde banda cercana hacia banda lejana);
+    pan>0 gira hacia +X (derecha); tilt>0 inclina hacia abajo (-Z);
+    roll gira sobre el eje óptico.
     """
     psi = np.deg2rad(pan_deg)
     theta = np.deg2rad(tilt_deg)
@@ -48,9 +53,12 @@ def build_ptz_rotation(pan_deg: float, tilt_deg: float, roll_deg: float = 0.0) -
     cos_t, sin_t = np.cos(theta), np.sin(theta)
     cos_p, sin_p = np.cos(psi), np.sin(psi)
 
-    f = np.array([cos_t * sin_p, cos_t * cos_p, -sin_t], dtype=np.float64)
-    r0 = np.array([cos_p, -sin_p, 0.0], dtype=np.float64)
-    d0 = np.cross(f, r0)
+    # Eje óptico (hacia -Y cuando pan=0, inclinado -Z con tilt>0)
+    f = np.array([cos_t * sin_p, -cos_t * cos_p, -sin_t], dtype=np.float64)
+    # Eje derecho de imagen (+u): (+1, 0, 0) cuando pan=0
+    r0 = np.array([cos_p, sin_p, 0.0], dtype=np.float64)
+    # Eje inferior de imagen (+v): apunta hacia +Y (cerca) y -Z (abajo), ortogonal a f y r0
+    d0 = np.array([-sin_t * sin_p, sin_t * cos_p, -cos_t], dtype=np.float64)
 
     cos_r, sin_r = np.cos(phi), np.sin(phi)
     r = cos_r * r0 + sin_r * d0
@@ -122,14 +130,15 @@ def estimate_initial_ptz_for_frame(
     if len(pitch_pts) == 0:
         return PTZFrameParams(pan_deg=0.0, tilt_deg=20.0, focal_px=float(fw), roll_deg=0.0)
 
-    # Usar el centroide ponderado de los puntos de cancha vistos
+    # Usar el centroide de los puntos de cancha vistos
     cx_m = float(np.median(pitch_pts[:, 0]))
     cy_m = float(np.median(pitch_pts[:, 1]))
     dx = cx_m - float(cam_pos_cm[0])
     dy = cy_m - float(cam_pos_cm[1])
     dz = float(cam_pos_cm[2])
 
-    pan_deg = float(np.rad2deg(np.arctan2(dx, dy)))
+    # Con cámara en Yc > 6800 mirando hacia -Y: sin(pan) ~ dx, cos(pan) ~ -dy
+    pan_deg = float(np.rad2deg(np.arctan2(dx, max(-dy, 100.0))))
     horiz = float(np.hypot(dx, dy))
     tilt_deg = float(np.clip(np.rad2deg(np.arctan2(dz, max(horiz, 100.0))), cfg.min_tilt_deg, cfg.max_tilt_deg))
 
@@ -337,6 +346,9 @@ def optimize_frame_ptz(
 
     line_w = float(line_cfg.weight) if (use_lines and line_cfg is not None) else 0.0
     max_line_d = float(line_cfg.max_dist_px) if (use_lines and line_cfg is not None) else 35.0
+    dm_sx = float(dist_map.shape[1]) / float(max(fw, 1)) if dist_map is not None else 1.0
+    dm_sy = float(dist_map.shape[0]) / float(max(fh, 1)) if dist_map is not None else 1.0
+    dm_inv_scale = 1.0 / max(0.5 * (dm_sx + dm_sy), 1e-6)
 
     def _residuals(vec: np.ndarray) -> np.ndarray:
         pan, tilt, focal = vec[0], vec[1], vec[2]
@@ -354,10 +366,14 @@ def optimize_frame_ptz(
             l_proj, l_valid = project_pitch_ptz(line_samples_cm, cam_pos_cm, pan, tilt, focal, fw, fh, roll)
             l_res = np.full(len(line_samples_cm), max_line_d * 0.5, dtype=np.float64)
             if np.any(l_valid):
-                vals, in_b = sample_distance_map_bilinear(dist_map, l_proj[l_valid])
+                pts_dm = l_proj[l_valid].copy()
+                if dm_sx != 1.0 or dm_sy != 1.0:
+                    pts_dm[:, 0] *= dm_sx
+                    pts_dm[:, 1] *= dm_sy
+                vals, in_b = sample_distance_map_bilinear(dist_map, pts_dm)
                 idx_v = np.flatnonzero(l_valid)
                 in_idx = idx_v[in_b]
-                l_res[in_idx] = vals[in_b]
+                l_res[in_idx] = np.minimum(vals[in_b] * dm_inv_scale, max_line_d)
                 # Puntos válidos fuera de imagen no deben penalizar (no son visibles)
                 out_idx = idx_v[~in_b]
                 l_res[out_idx] = 0.0
@@ -389,11 +405,11 @@ def optimize_frame_ptz(
     valid_flag = True
     if len(p_f64) > 0:
         proj_o, ok_o = project_pitch_ptz(p_f64, cam_pos_cm, pan_o, tilt_o, focal_o, fw, fh, roll_o)
-        if not np.all(ok_o):
+        if int(np.sum(ok_o)) < min(2, len(p_f64)):
             valid_flag = False
             reproj_err = float("inf")
         else:
-            errs = np.linalg.norm(proj_o - f_f64, axis=1)
+            errs = np.linalg.norm(proj_o[ok_o] - f_f64[ok_o], axis=1)
             reproj_err = float(np.median(errs))
             if reproj_err > cfg.max_reproj_err_px:
                 valid_flag = False

@@ -45,12 +45,35 @@ class PTZPipelineResult:
     calib_success: bool
 
 
+def _filter_border_detections(
+    det: Optional[FrameKeypointDetections],
+    fw: int,
+    fh: int,
+    margin_px: float,
+) -> Optional[FrameKeypointDetections]:
+    if det is None or len(det.frame_pts) == 0:
+        return det
+    x = det.frame_pts[:, 0]
+    y = det.frame_pts[:, 1]
+    keep = (x >= margin_px) & (x <= fw - margin_px) & (y >= margin_px) & (y <= fh - margin_px)
+    if np.all(keep):
+        return det
+    idx = np.flatnonzero(keep)
+    return FrameKeypointDetections(
+        pitch_pts=det.pitch_pts[idx],
+        frame_pts=det.frame_pts[idx],
+        confs=det.confs[idx],
+        labels=[det.labels[i] for i in idx],
+    )
+
+
 def solve_ptz_homography_sequence(
     frames_bgr: Sequence[np.ndarray],
     detections_by_frame: Sequence[Optional[FrameKeypointDetections]],
     cfg: HomographyConfig,
     player_bboxes_by_frame: Optional[Sequence[Optional[Sequence[Tuple[float, float, float, float]]]]] = None,
     signatures: Optional[Sequence[FrameSignature]] = None,
+    frame_size: Optional[Tuple[int, int]] = None,
 ) -> PTZPipelineResult:
     """
     Ejecuta el pipeline completo de homografía PTZ en 4 etapas:
@@ -72,11 +95,16 @@ def solve_ptz_homography_sequence(
             calib_success=False,
         )
 
-    fh, fw = frames_bgr[0].shape[:2]
+    work_h, work_w = frames_bgr[0].shape[:2]
+    fw, fh = frame_size if frame_size is not None else (work_w, work_h)
+    box_sx = work_w / float(max(fw, 1))
+    box_sy = work_h / float(max(fh, 1))
+    filtered_dets = [_filter_border_detections(d, fw, fh, cfg.border_margin_px) for d in detections_by_frame]
+
     sigs = list(signatures) if signatures is not None else [compute_frame_signature(f, cfg.shot_cut) for f in frames_bgr]
     kpt_counts: List[Optional[int]] = [
         len(d.pitch_pts) if d is not None else None
-        for d in detections_by_frame
+        for d in filtered_dets
     ]
 
     # 1) Segmentación de tomas
@@ -92,7 +120,7 @@ def solve_ptz_homography_sequence(
     for idx in range(n):
         if not is_main_frame[idx]:
             continue
-        det = detections_by_frame[idx]
+        det = filtered_dets[idx]
         if det is not None and len(det.pitch_pts) >= 4:
             calib_indices.append(idx)
             calib_pitch.append(det.pitch_pts)
@@ -129,13 +157,18 @@ def solve_ptz_homography_sequence(
 
         for idx in range(seg.start_idx, seg.end_idx):
             frame = frames_bgr[idx]
-            p_boxes = player_bboxes_by_frame[idx] if player_bboxes_by_frame is not None else None
-            det = detections_by_frame[idx]
+            p_boxes_raw = player_bboxes_by_frame[idx] if player_bboxes_by_frame is not None else None
+            p_boxes_work = (
+                [(x1 * box_sx, y1 * box_sy, x2 * box_sx, y2 * box_sy) for x1, y1, x2, y2 in p_boxes_raw]
+                if (p_boxes_raw and (box_sx != 1.0 or box_sy != 1.0))
+                else p_boxes_raw
+            )
+            det = filtered_dets[idx]
 
             # Flujo óptico de respaldo cuadro a cuadro
             lk_pred: Optional[PTZFrameParams] = None
             if cfg.temporal.lk_enabled:
-                lk_pred, _ = lk_tracker.step(frame, prev_params, player_bboxes_xyxy=p_boxes)
+                lk_pred, _ = lk_tracker.step(frame, prev_params, player_bboxes_xyxy=p_boxes_raw)
 
             # Usar warm-start de Pasada 1 si es frame calibrado, si no el último válido o LK
             warm_init = calib_res.frame_params.get(idx)
@@ -148,7 +181,7 @@ def solve_ptz_homography_sequence(
                 dist_map = (
                     compute_line_distance_map(
                         frame,
-                        player_bboxes_xyxy=p_boxes,
+                        player_bboxes_xyxy=p_boxes_work,
                         line_cfg=cfg.line_refinement,
                         shot_cfg=cfg.shot_cut,
                     )
@@ -168,6 +201,24 @@ def solve_ptz_homography_sequence(
                     line_samples_cm=line_samples_cm,
                     line_cfg=cfg.line_refinement,
                 )
+
+                # Si falló desde warm_init pero hay suficientes keypoints, reintentar desde estimación fresca
+                if not opt_p.valid and warm_init is not None and n_kpts >= 4:
+                    opt_fresh = optimize_frame_ptz(
+                        cam_pos_cm=cam_pos_cm,
+                        pitch_pts=det.pitch_pts,
+                        frame_pts=det.frame_pts,
+                        confs=det.confs,
+                        fw=fw,
+                        fh=fh,
+                        cfg=cfg.ptz,
+                        prev_params=None,
+                        dist_map=dist_map,
+                        line_samples_cm=line_samples_cm,
+                        line_cfg=cfg.line_refinement,
+                    )
+                    if opt_fresh.valid:
+                        opt_p = opt_fresh
 
                 # Detectar salto anómalo frente al flujo óptico LK
                 if (

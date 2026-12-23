@@ -30,10 +30,11 @@ class PTZConfig:
     calib_collinear_ratio_max: float = 18.0
     calib_min_spread_x_px: float = 180.0
     calib_min_spread_y_px: float = 90.0
-    # Posición inicial por defecto en cm (lateral de transmisión FIFA 10500 x 6800 cm)
-    default_cam_pos_cm: tuple[float, float, float] = (5250.0, -4500.0, 1800.0)
-    cam_bounds_low_cm: tuple[float, float, float] = (-4000.0, -12000.0, 500.0)
-    cam_bounds_high_cm: tuple[float, float, float] = (14500.0, 18000.0, 6000.0)
+    # Posición inicial por defecto en cm (lateral cercano de transmisión FIFA 10500 x 6800 cm)
+    # En pitch_config.py: Y=0 es banda superior (lejana) y Y=6800 es banda inferior (cercana).
+    default_cam_pos_cm: tuple[float, float, float] = (5250.0, 11300.0, 1800.0)
+    cam_bounds_low_cm: tuple[float, float, float] = (-4000.0, 7200.0, 400.0)
+    cam_bounds_high_cm: tuple[float, float, float] = (14500.0, 22000.0, 6500.0)
 
     # Optimización por frame (Pasada 2)
     loss: Literal["soft_l1", "huber", "linear"] = "soft_l1"
@@ -152,9 +153,9 @@ class HomographyConfig:
             calib_collinear_ratio_max=float(ptz_raw.get("calib_collinear_ratio_max", 18.0)),
             calib_min_spread_x_px=float(ptz_raw.get("calib_min_spread_x_px", 180.0)),
             calib_min_spread_y_px=float(ptz_raw.get("calib_min_spread_y_px", 90.0)),
-            default_cam_pos_cm=tuple(float(v) for v in ptz_raw.get("default_cam_pos_cm", (5250.0, -4500.0, 1800.0))),  # type: ignore[arg-type]
-            cam_bounds_low_cm=tuple(float(v) for v in ptz_raw.get("cam_bounds_low_cm", (-4000.0, -12000.0, 500.0))),  # type: ignore[arg-type]
-            cam_bounds_high_cm=tuple(float(v) for v in ptz_raw.get("cam_bounds_high_cm", (14500.0, 18000.0, 6000.0))),  # type: ignore[arg-type]
+            default_cam_pos_cm=tuple(float(v) for v in ptz_raw.get("default_cam_pos_cm", (5250.0, 11300.0, 1800.0))),  # type: ignore[arg-type]
+            cam_bounds_low_cm=tuple(float(v) for v in ptz_raw.get("cam_bounds_low_cm", (-4000.0, 7200.0, 400.0))),  # type: ignore[arg-type]
+            cam_bounds_high_cm=tuple(float(v) for v in ptz_raw.get("cam_bounds_high_cm", (14500.0, 22000.0, 6500.0))),  # type: ignore[arg-type]
             loss=str(ptz_raw.get("loss", "soft_l1")),  # type: ignore[arg-type]
             f_scale_px=float(ptz_raw.get("f_scale_px", 6.0)),
             allow_roll=bool(ptz_raw.get("allow_roll", True)),
