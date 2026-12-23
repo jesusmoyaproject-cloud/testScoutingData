@@ -84,18 +84,24 @@ homography:
   ptz:
     calib_max_frames: 45
     loss: "soft_l1"
-    f_scale_px: 6.0
-    allow_roll: true
+    f_scale_px: 5.0
+    allow_roll: false
     max_roll_deg: 2.0
+    focal_reg_weight: 0.25
+    tilt_reg_weight: 4.0
   line_refinement:
     enabled: true
-    weight: 0.35
+    weight: 0.15
+    only_when_kpts_lte: 6
     max_dist_px: 35.0
   temporal:
     lk_enabled: true
     smoother: "savgol"      # "savgol" | "rts"
-    savgol_window: 15
+    savgol_window: 25
     savgol_polyorder: 2
+    focal_median_window: 11
+    focal_savgol_window: 55
+    max_interp_gap_frames: 30
   debug:
     enabled: false
     compare_with_legacy: false

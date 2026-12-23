@@ -285,13 +285,90 @@ def calibrate_global_stadium_ptz(
         )
 
     calib_rmse = float(np.sqrt(np.mean(sq_errs))) if sq_errs else float("inf")
-    return PTZCalibrationResult(
+    stage1 = PTZCalibrationResult(
         cam_pos_cm=cam_opt,
         frame_params=calib_map,
         calib_frame_indices=[item[1] for item in selected],
         calib_rmse_px=calib_rmse,
         success=bool(sol.success or calib_rmse < cfg.max_reproj_err_px * 2.0),
     )
+
+    # Etapa 2 (recorte de outliers): re-calibrar usando solo frames limpios (rmse <= calib_trim_err_px)
+    if calib_rmse > cfg.calib_trim_err_px and len(selected) >= cfg.calib_min_frames + 2:
+        clean_sel = [
+            item for item in selected
+            if item[1] in calib_map and calib_map[item[1]].reproj_err_px <= cfg.calib_trim_err_px
+        ]
+        if len(clean_sel) >= cfg.calib_min_frames and len(clean_sel) < len(selected):
+            m2 = len(clean_sel)
+            x0_2 = np.empty(3 + 3 * m2, dtype=np.float64)
+            x0_2[:3] = cam_opt
+            lb_2 = np.empty_like(x0_2)
+            ub_2 = np.empty_like(x0_2)
+            lb_2[:3] = lb[:3]
+            ub_2[:3] = ub[:3]
+            xs_2 = np.ones_like(x0_2)
+            xs_2[:3] = 500.0
+            for k, (_, f_idx, _, _, _) in enumerate(clean_sel):
+                base = 3 + 3 * k
+                fp = calib_map[f_idx]
+                x0_2[base : base + 3] = [fp.pan_deg, fp.tilt_deg, fp.focal_px]
+                lb_2[base : base + 3] = [-175.0, cfg.min_tilt_deg, cfg.min_focal_px]
+                ub_2[base : base + 3] = [175.0, cfg.max_tilt_deg, cfg.max_focal_px]
+                xs_2[base : base + 3] = [5.0, 2.0, 200.0]
+
+            def _residuals2(vec: np.ndarray) -> np.ndarray:
+                c_pos = vec[:3]
+                res_list: List[np.ndarray] = []
+                for k, (_, _, p_g, f_g, c_g) in enumerate(clean_sel):
+                    base = 3 + 3 * k
+                    pan, tilt, focal = vec[base], vec[base + 1], vec[base + 2]
+                    proj, valid = project_pitch_ptz(p_g, c_pos, pan, tilt, focal, fw, fh, roll_deg=0.0)
+                    w = np.sqrt(np.clip(c_g, 0.2, 1.0))
+                    diff = np.empty_like(f_g)
+                    diff[valid] = (proj[valid] - f_g[valid]) * w[valid, None]
+                    diff[~valid] = 500.0
+                    res_list.append(diff.ravel())
+                return np.concatenate(res_list)
+
+            sol2 = least_squares(
+                _residuals2,
+                x0_2,
+                bounds=(lb_2, ub_2),
+                loss=cfg.loss,
+                f_scale=cfg.f_scale_px,
+                x_scale=xs_2,
+                max_nfev=cfg.max_nfev_pass1,
+            )
+            cam_opt2 = sol2.x[:3]
+            calib_map2: dict[int, PTZFrameParams] = {}
+            sq_errs2: List[float] = []
+            for k, (_, f_idx, p_g, f_g, _) in enumerate(clean_sel):
+                base = 3 + 3 * k
+                pan, tilt, focal = float(sol2.x[base]), float(sol2.x[base + 1]), float(sol2.x[base + 2])
+                proj, valid = project_pitch_ptz(p_g, cam_opt2, pan, tilt, focal, fw, fh, roll_deg=0.0)
+                if np.all(valid):
+                    errs = np.linalg.norm(proj - f_g, axis=1)
+                    rmse = float(np.sqrt(np.mean(errs ** 2)))
+                    sq_errs2.extend((errs ** 2).tolist())
+                else:
+                    rmse = float("inf")
+                calib_map2[f_idx] = PTZFrameParams(
+                    pan_deg=pan, tilt_deg=tilt, focal_px=focal, roll_deg=0.0,
+                    valid=np.isfinite(rmse) and rmse <= cfg.max_reproj_err_px * 2.0,
+                    reproj_err_px=rmse, source="calib",
+                )
+            rmse2 = float(np.sqrt(np.mean(sq_errs2))) if sq_errs2 else float("inf")
+            if rmse2 < calib_rmse:
+                return PTZCalibrationResult(
+                    cam_pos_cm=cam_opt2,
+                    frame_params=calib_map2,
+                    calib_frame_indices=[item[1] for item in clean_sel],
+                    calib_rmse_px=rmse2,
+                    success=True,
+                )
+
+    return stage1
 
 
 def optimize_frame_ptz(
@@ -326,6 +403,7 @@ def optimize_frame_ptz(
         and line_cfg is not None
         and line_cfg.enabled
         and line_cfg.weight > 0.0
+        and len(pitch_pts) <= line_cfg.only_when_kpts_lte
     )
 
     if cfg.allow_roll:
@@ -364,20 +442,32 @@ def optimize_frame_ptz(
 
         if use_lines and dist_map is not None and line_samples_cm is not None:
             l_proj, l_valid = project_pitch_ptz(line_samples_cm, cam_pos_cm, pan, tilt, focal, fw, fh, roll)
-            l_res = np.full(len(line_samples_cm), max_line_d * 0.5, dtype=np.float64)
+            l_res = np.zeros(len(line_samples_cm), dtype=np.float64)
+            n_vis = 0
             if np.any(l_valid):
                 pts_dm = l_proj[l_valid].copy()
                 if dm_sx != 1.0 or dm_sy != 1.0:
                     pts_dm[:, 0] *= dm_sx
                     pts_dm[:, 1] *= dm_sy
                 vals, in_b = sample_distance_map_bilinear(dist_map, pts_dm)
-                idx_v = np.flatnonzero(l_valid)
-                in_idx = idx_v[in_b]
-                l_res[in_idx] = np.minimum(vals[in_b] * dm_inv_scale, max_line_d)
-                # Puntos válidos fuera de imagen no deben penalizar (no son visibles)
-                out_idx = idx_v[~in_b]
-                l_res[out_idx] = 0.0
-            parts.append(l_res * line_w)
+                n_vis = int(np.sum(in_b))
+                if n_vis > 0:
+                    idx_v = np.flatnonzero(l_valid)
+                    in_idx = idx_v[in_b]
+                    l_res[in_idx] = np.minimum(vals[in_b] * dm_inv_scale, max_line_d)
+            # Normalizar por sqrt(n_vis) para que las líneas nunca dominen sobre los keypoints YOLO
+            norm_w = line_w / np.sqrt(float(max(n_vis, 1))) * np.sqrt(float(max(len(p_f64), 2)))
+            parts.append(l_res * norm_w)
+
+        # Regularización temporal suave sobre focal y tilt para evitar respiración ("se ancha y desancha")
+        if prev_params is not None and prev_params.valid:
+            reg_terms = []
+            if cfg.focal_reg_weight > 0.0:
+                reg_terms.append((focal - prev_params.focal_px) * cfg.focal_reg_weight)
+            if cfg.tilt_reg_weight > 0.0:
+                reg_terms.append((tilt - prev_params.tilt_deg) * cfg.tilt_reg_weight)
+            if reg_terms:
+                parts.append(np.array(reg_terms, dtype=np.float64))
 
         return np.concatenate(parts)
 
@@ -393,6 +483,29 @@ def optimize_frame_ptz(
 
     pan_o, tilt_o, focal_o = float(sol.x[0]), float(sol.x[1]), float(sol.x[2])
     roll_o = float(sol.x[3]) if cfg.allow_roll else 0.0
+
+    # Recorte iterativo de keypoints outliers en el frame (si hay >= 5 keypoints)
+    if len(p_f64) >= 5:
+        proj_chk, ok_chk = project_pitch_ptz(p_f64, cam_pos_cm, pan_o, tilt_o, focal_o, fw, fh, roll_o)
+        if np.any(ok_chk):
+            errs_chk = np.full(len(p_f64), np.inf, dtype=np.float64)
+            errs_chk[ok_chk] = np.linalg.norm(proj_chk[ok_chk] - f_f64[ok_chk], axis=1)
+            inl_mask = errs_chk <= cfg.outlier_kpt_thresh_px
+            if 4 <= int(inl_mask.sum()) < len(p_f64):
+                p_f64 = p_f64[inl_mask]
+                f_f64 = f_f64[inl_mask]
+                w_kpt = w_kpt[inl_mask]
+                sol2 = least_squares(
+                    _residuals,
+                    sol.x,
+                    bounds=(lb, ub),
+                    loss=cfg.loss,
+                    f_scale=cfg.f_scale_px,
+                    x_scale=x_scale,
+                    max_nfev=max(25, cfg.max_nfev_pass2 // 2),
+                )
+                pan_o, tilt_o, focal_o = float(sol2.x[0]), float(sol2.x[1]), float(sol2.x[2])
+                roll_o = float(sol2.x[3]) if cfg.allow_roll else 0.0
 
     # Verificar salto brusco de zoom respecto al warm-start
     if prev_params is not None and prev_params.valid and prev_params.focal_px > 1.0:

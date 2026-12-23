@@ -3,7 +3,7 @@
 from typing import List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
-from scipy.signal import savgol_filter
+from scipy.signal import medfilt, savgol_filter
 
 from homography.config import LineRefinementConfig, PTZConfig, ShotCutConfig, TemporalConfig
 from homography.line_refinement import build_grass_and_player_mask
@@ -163,56 +163,73 @@ def smooth_ptz_segments(
             continue
 
         seg_len = e - s
-        rel_idx = np.arange(seg_len, dtype=np.float64)
-        v_arr = np.array(valid_rel, dtype=np.float64)
+        # Dividir en sub-segmentos si existe un hueco de frames inválidos > max_interp_gap_frames
+        sub_runs: List[List[int]] = [[valid_rel[0]]]
+        for vr in valid_rel[1:]:
+            if vr - sub_runs[-1][-1] > tmp_cfg.max_interp_gap_frames:
+                sub_runs.append([vr])
+            else:
+                sub_runs[-1].append(vr)
 
-        pans = np.interp(rel_idx, v_arr, [raw_params[s + i].pan_deg for i in valid_rel])  # type: ignore[union-attr]
-        tilts = np.interp(rel_idx, v_arr, [raw_params[s + i].tilt_deg for i in valid_rel])  # type: ignore[union-attr]
-        focals = np.interp(rel_idx, v_arr, [raw_params[s + i].focal_px for i in valid_rel])  # type: ignore[union-attr]
-        rolls = np.interp(rel_idx, v_arr, [raw_params[s + i].roll_deg for i in valid_rel])  # type: ignore[union-attr]
+        for run_valid in sub_runs:
+            r_start, r_end = run_valid[0], run_valid[-1] + 1
+            run_len = r_end - r_start
+            rel_idx = np.arange(r_start, r_end, dtype=np.float64)
+            v_arr = np.array(run_valid, dtype=np.float64)
 
-        if tmp_cfg.smoother == "rts":
-            pans_s = _kalman_rts_smooth_1d(pans, tmp_cfg.rts_process_noise_angle, tmp_cfg.rts_meas_noise_angle)
-            tilts_s = _kalman_rts_smooth_1d(tilts, tmp_cfg.rts_process_noise_angle, tmp_cfg.rts_meas_noise_angle)
-            focals_s = _kalman_rts_smooth_1d(focals, tmp_cfg.rts_process_noise_focal, tmp_cfg.rts_meas_noise_focal)
-            rolls_s = _kalman_rts_smooth_1d(rolls, tmp_cfg.rts_process_noise_angle * 0.25, tmp_cfg.rts_meas_noise_angle)
-        else:
-            pans_s = _savgol_smooth_1d(pans, tmp_cfg.savgol_window, tmp_cfg.savgol_polyorder)
-            tilts_s = _savgol_smooth_1d(tilts, tmp_cfg.savgol_window, tmp_cfg.savgol_polyorder)
-            focals_s = _savgol_smooth_1d(focals, tmp_cfg.savgol_window, tmp_cfg.savgol_polyorder)
-            rolls_s = _savgol_smooth_1d(rolls, tmp_cfg.savgol_window, tmp_cfg.savgol_polyorder)
+            pans = np.interp(rel_idx, v_arr, [raw_params[s + i].pan_deg for i in run_valid])  # type: ignore[union-attr]
+            tilts = np.interp(rel_idx, v_arr, [raw_params[s + i].tilt_deg for i in run_valid])  # type: ignore[union-attr]
+            focals = np.interp(rel_idx, v_arr, [raw_params[s + i].focal_px for i in run_valid])  # type: ignore[union-attr]
+            rolls = np.interp(rel_idx, v_arr, [raw_params[s + i].roll_deg for i in run_valid])  # type: ignore[union-attr]
 
-        tilts_s = np.clip(tilts_s, ptz_cfg.min_tilt_deg, ptz_cfg.max_tilt_deg)
-        focals_s = np.clip(focals_s, ptz_cfg.min_focal_px, ptz_cfg.max_focal_px)
-        if ptz_cfg.allow_roll:
-            rolls_s = np.clip(rolls_s, -ptz_cfg.max_roll_deg, ptz_cfg.max_roll_deg)
-        else:
-            rolls_s[:] = 0.0
+            # Filtro de mediana previo en focal para eliminar picos bruscos antes de suavizar
+            if run_len >= 5 and tmp_cfg.focal_median_window >= 3:
+                mw = min(tmp_cfg.focal_median_window, run_len if run_len % 2 == 1 else run_len - 1)
+                if mw >= 3:
+                    focals = medfilt(focals, kernel_size=mw)
 
-        for offset in range(seg_len):
-            idx = s + offset
-            orig = raw_params[idx]
-            src = orig.source if (orig is not None and orig.valid) else "interp"
-            err = orig.reproj_err_px if (orig is not None and orig.valid) else 0.0
-            p_obj = PTZFrameParams(
-                pan_deg=float(pans_s[offset]),
-                tilt_deg=float(tilts_s[offset]),
-                focal_px=float(focals_s[offset]),
-                roll_deg=float(rolls_s[offset]),
-                valid=True,
-                reproj_err_px=err,
-                source=src,
-            )
-            smoothed_params[idx] = p_obj
-            h_matrices[idx] = ptz_to_homography(
-                cam_pos_cm=cam_pos_cm,
-                pan_deg=p_obj.pan_deg,
-                tilt_deg=p_obj.tilt_deg,
-                focal_px=p_obj.focal_px,
-                fw=fw,
-                fh=fh,
-                roll_deg=p_obj.roll_deg,
-            )
+            if tmp_cfg.smoother == "rts":
+                pans_s = _kalman_rts_smooth_1d(pans, tmp_cfg.rts_process_noise_angle, tmp_cfg.rts_meas_noise_angle)
+                tilts_s = _kalman_rts_smooth_1d(tilts, tmp_cfg.rts_process_noise_angle, tmp_cfg.rts_meas_noise_angle)
+                focals_s = _kalman_rts_smooth_1d(focals, tmp_cfg.rts_process_noise_focal, tmp_cfg.rts_meas_noise_focal)
+                rolls_s = _kalman_rts_smooth_1d(rolls, tmp_cfg.rts_process_noise_angle * 0.25, tmp_cfg.rts_meas_noise_angle)
+            else:
+                pans_s = _savgol_smooth_1d(pans, tmp_cfg.savgol_window, tmp_cfg.savgol_polyorder)
+                tilts_s = _savgol_smooth_1d(tilts, tmp_cfg.savgol_window, tmp_cfg.savgol_polyorder)
+                focals_s = _savgol_smooth_1d(focals, tmp_cfg.focal_savgol_window, tmp_cfg.savgol_polyorder)
+                rolls_s = _savgol_smooth_1d(rolls, tmp_cfg.savgol_window, tmp_cfg.savgol_polyorder)
+
+            tilts_s = np.clip(tilts_s, ptz_cfg.min_tilt_deg, ptz_cfg.max_tilt_deg)
+            focals_s = np.clip(focals_s, ptz_cfg.min_focal_px, ptz_cfg.max_focal_px)
+            if ptz_cfg.allow_roll:
+                rolls_s = np.clip(rolls_s, -ptz_cfg.max_roll_deg, ptz_cfg.max_roll_deg)
+            else:
+                rolls_s[:] = 0.0
+
+            for offset_in_run in range(run_len):
+                idx = s + r_start + offset_in_run
+                orig = raw_params[idx]
+                src = orig.source if (orig is not None and orig.valid) else "interp"
+                err = orig.reproj_err_px if (orig is not None and orig.valid) else 0.0
+                p_obj = PTZFrameParams(
+                    pan_deg=float(pans_s[offset_in_run]),
+                    tilt_deg=float(tilts_s[offset_in_run]),
+                    focal_px=float(focals_s[offset_in_run]),
+                    roll_deg=float(rolls_s[offset_in_run]),
+                    valid=True,
+                    reproj_err_px=err,
+                    source=src,
+                )
+                smoothed_params[idx] = p_obj
+                h_matrices[idx] = ptz_to_homography(
+                    cam_pos_cm=cam_pos_cm,
+                    pan_deg=p_obj.pan_deg,
+                    tilt_deg=p_obj.tilt_deg,
+                    focal_px=p_obj.focal_px,
+                    fw=fw,
+                    fh=fh,
+                    roll_deg=p_obj.roll_deg,
+                )
 
     return smoothed_params, h_matrices
 

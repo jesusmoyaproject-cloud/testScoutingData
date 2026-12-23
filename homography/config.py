@@ -38,8 +38,8 @@ class PTZConfig:
 
     # Optimización por frame (Pasada 2)
     loss: Literal["soft_l1", "huber", "linear"] = "soft_l1"
-    f_scale_px: float = 6.0
-    allow_roll: bool = True
+    f_scale_px: float = 5.0
+    allow_roll: bool = False
     max_roll_deg: float = 2.0
     min_focal_px: float = 400.0
     max_focal_px: float = 8000.0
@@ -47,8 +47,12 @@ class PTZConfig:
     max_tilt_deg: float = 75.0
     max_nfev_pass1: int = 120
     max_nfev_pass2: int = 60
-    max_reproj_err_px: float = 25.0
-    zoom_jump_ratio_thresh: float = 0.25
+    max_reproj_err_px: float = 20.0
+    zoom_jump_ratio_thresh: float = 0.15
+    calib_trim_err_px: float = 12.0
+    outlier_kpt_thresh_px: float = 22.0
+    focal_reg_weight: float = 0.25
+    tilt_reg_weight: float = 4.0
 
 
 @dataclass(frozen=True)
@@ -56,7 +60,8 @@ class LineRefinementConfig:
     """Parámetros del refinamiento híbrido por líneas blancas (Distance Transform)."""
 
     enabled: bool = True
-    weight: float = 0.35
+    weight: float = 0.15
+    only_when_kpts_lte: int = 6
     max_dist_px: float = 35.0
     tophat_kernel_size: int = 15
     white_thresh: int = 24
@@ -76,12 +81,15 @@ class TemporalConfig:
     lk_jump_thresh_px: float = 45.0
     min_reliable_kpts: int = 3
     smoother: Literal["savgol", "rts"] = "savgol"
-    savgol_window: int = 15
+    savgol_window: int = 25
     savgol_polyorder: int = 2
+    focal_median_window: int = 11
+    focal_savgol_window: int = 55
+    max_interp_gap_frames: int = 30
     rts_process_noise_angle: float = 0.08
-    rts_process_noise_focal: float = 12.0
+    rts_process_noise_focal: float = 4.0
     rts_meas_noise_angle: float = 0.35
-    rts_meas_noise_focal: float = 45.0
+    rts_meas_noise_focal: float = 80.0
 
 
 @dataclass(frozen=True)
@@ -157,8 +165,8 @@ class HomographyConfig:
             cam_bounds_low_cm=tuple(float(v) for v in ptz_raw.get("cam_bounds_low_cm", (-4000.0, 7200.0, 400.0))),  # type: ignore[arg-type]
             cam_bounds_high_cm=tuple(float(v) for v in ptz_raw.get("cam_bounds_high_cm", (14500.0, 22000.0, 6500.0))),  # type: ignore[arg-type]
             loss=str(ptz_raw.get("loss", "soft_l1")),  # type: ignore[arg-type]
-            f_scale_px=float(ptz_raw.get("f_scale_px", 6.0)),
-            allow_roll=bool(ptz_raw.get("allow_roll", True)),
+            f_scale_px=float(ptz_raw.get("f_scale_px", 5.0)),
+            allow_roll=bool(ptz_raw.get("allow_roll", False)),
             max_roll_deg=float(ptz_raw.get("max_roll_deg", 2.0)),
             min_focal_px=float(ptz_raw.get("min_focal_px", 400.0)),
             max_focal_px=float(ptz_raw.get("max_focal_px", 8000.0)),
@@ -166,13 +174,18 @@ class HomographyConfig:
             max_tilt_deg=float(ptz_raw.get("max_tilt_deg", 75.0)),
             max_nfev_pass1=int(ptz_raw.get("max_nfev_pass1", 120)),
             max_nfev_pass2=int(ptz_raw.get("max_nfev_pass2", 60)),
-            max_reproj_err_px=float(ptz_raw.get("max_reproj_err_px", 25.0)),
-            zoom_jump_ratio_thresh=float(ptz_raw.get("zoom_jump_ratio_thresh", 0.25)),
+            max_reproj_err_px=float(ptz_raw.get("max_reproj_err_px", 20.0)),
+            zoom_jump_ratio_thresh=float(ptz_raw.get("zoom_jump_ratio_thresh", 0.15)),
+            calib_trim_err_px=float(ptz_raw.get("calib_trim_err_px", 12.0)),
+            outlier_kpt_thresh_px=float(ptz_raw.get("outlier_kpt_thresh_px", 22.0)),
+            focal_reg_weight=float(ptz_raw.get("focal_reg_weight", 0.25)),
+            tilt_reg_weight=float(ptz_raw.get("tilt_reg_weight", 4.0)),
         )
 
         line_refinement = LineRefinementConfig(
             enabled=bool(lr_raw.get("enabled", True)),
-            weight=float(lr_raw.get("weight", 0.35)),
+            weight=float(lr_raw.get("weight", 0.15)),
+            only_when_kpts_lte=int(lr_raw.get("only_when_kpts_lte", 6)),
             max_dist_px=float(lr_raw.get("max_dist_px", 35.0)),
             tophat_kernel_size=int(lr_raw.get("tophat_kernel_size", 15)),
             white_thresh=int(lr_raw.get("white_thresh", 24)),
@@ -189,12 +202,15 @@ class HomographyConfig:
             lk_jump_thresh_px=float(tmp_raw.get("lk_jump_thresh_px", 45.0)),
             min_reliable_kpts=int(tmp_raw.get("min_reliable_kpts", 3)),
             smoother=str(tmp_raw.get("smoother", "savgol")),  # type: ignore[arg-type]
-            savgol_window=int(tmp_raw.get("savgol_window", 15)),
+            savgol_window=int(tmp_raw.get("savgol_window", 25)),
             savgol_polyorder=int(tmp_raw.get("savgol_polyorder", 2)),
+            focal_median_window=int(tmp_raw.get("focal_median_window", 11)),
+            focal_savgol_window=int(tmp_raw.get("focal_savgol_window", 55)),
+            max_interp_gap_frames=int(tmp_raw.get("max_interp_gap_frames", 30)),
             rts_process_noise_angle=float(tmp_raw.get("rts_process_noise_angle", 0.08)),
-            rts_process_noise_focal=float(tmp_raw.get("rts_process_noise_focal", 12.0)),
+            rts_process_noise_focal=float(tmp_raw.get("rts_process_noise_focal", 4.0)),
             rts_meas_noise_angle=float(tmp_raw.get("rts_meas_noise_angle", 0.35)),
-            rts_meas_noise_focal=float(tmp_raw.get("rts_meas_noise_focal", 45.0)),
+            rts_meas_noise_focal=float(tmp_raw.get("rts_meas_noise_focal", 80.0)),
         )
 
         debug = DebugConfig(
