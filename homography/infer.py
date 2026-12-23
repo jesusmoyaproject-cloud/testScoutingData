@@ -401,13 +401,23 @@ def _run_homography_ptz_offline(cfg: dict[str, Any], h_cfg: HomographyConfig) ->
                         ])
 
                 if sink is not None and panel_renderer is not None:
-                    vis_pts = det.frame_pts if (det is not None and len(det.frame_pts) > 0) else None
-                    vis_labels = det.labels if det is not None else []
+                    vis_pts: Optional[np.ndarray] = None
+                    vis_labels: List[str] = []
+                    if pitch_to_frame is not None:
+                        proj_vis = pitch_to_frame.transform_points(MODEL_VERTICES)
+                        in_b = (
+                            (proj_vis[:, 0] >= 0)
+                            & (proj_vis[:, 0] < fw)
+                            & (proj_vis[:, 1] >= 0)
+                            & (proj_vis[:, 1] < fh)
+                        )
+                        if in_b.any():
+                            vis_pts = proj_vis[in_b]
+                            vis_labels = [l for l, ok in zip(MODEL_KEYPOINT_LABELS, in_b) if ok]
                     left_panel = panel_renderer.render(
                         frame=frame,
                         frame_to_pitch=frame_to_pitch,
                         detected_frame_pts=vis_pts,
-                        detected_real_pitch_pts=det.pitch_pts if (det is not None and len(det.pitch_pts) > 0) else None,
                     )
                     right_panel = annotate_video_frame(
                         frame=frame,

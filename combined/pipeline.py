@@ -884,41 +884,44 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                         cv2.addWeighted(overlay, 0.55, panel, 0.45, 0.0, panel)
                         _draw_pitch_lines_2d(panel, margin_x, margin_top, pitch_w, pitch_h, CONFIG, line_col=(165, 165, 165), thickness=1)
 
-                # Pintar keypoints en la cancha 2D: posición REAL (azul/cian) vs. posición DETECTADA (magenta)
+                # Pintar keypoints en la cancha 2D: referencia REAL (azul) + keypoints SUAVIZADOS visibles (magenta)
                 for vx_cm, vy_cm in MODEL_VERTICES:
                     rx_p = int(round(margin_x + float(np.clip((vx_cm / 100.0) / length_m, 0.0, 1.0)) * pitch_w))
                     ry_p = int(round(margin_top + float(np.clip((vy_cm / 100.0) / width_m, 0.0, 1.0)) * pitch_h))
-                    cv2.circle(panel, (rx_p, ry_p), 3, (205, 175, 120), 1, cv2.LINE_AA)
+                    cv2.circle(panel, (rx_p, ry_p), 4, (210, 155, 0), -1, cv2.LINE_AA)
+                    cv2.circle(panel, (rx_p, ry_p), 4, (60, 60, 60), 1, cv2.LINE_AA)
 
-                if vt_f2p is not None and last_kpt_det is not None and (frame_idx - last_kpt_frame) <= max(homo_yolo_stride * 2, 6):
-                    det_cm_2d = vt_f2p.transform_points(last_kpt_det.frame_pts)
-                    for i_k, kpt_lbl in enumerate(last_kpt_det.labels):
-                        rx_m, ry_m = float(last_kpt_det.pitch_pts[i_k, 0]) / 100.0, float(last_kpt_det.pitch_pts[i_k, 1]) / 100.0
-                        dx_m, dy_m = float(det_cm_2d[i_k, 0]) / 100.0, float(det_cm_2d[i_k, 1]) / 100.0
-                        if not (np.isfinite(dx_m) and np.isfinite(dy_m)):
-                            continue
-                        rx_p = int(round(margin_x + float(np.clip(rx_m / length_m, 0.0, 1.0)) * pitch_w))
-                        ry_p = int(round(margin_top + float(np.clip(ry_m / width_m, 0.0, 1.0)) * pitch_h))
-                        dx_p = int(round(margin_x + float(np.clip(dx_m / length_m, -0.05, 1.05)) * pitch_w))
-                        dy_p = int(round(margin_top + float(np.clip(dy_m / width_m, -0.05, 1.05)) * pitch_h))
-                        # Línea de error entre posición real y posición detectada proyectada
-                        cv2.line(panel, (rx_p, ry_p), (dx_p, dy_p), (150, 120, 210), 1, cv2.LINE_AA)
-                        # Posición REAL del keypoint (cian/azul)
-                        cv2.circle(panel, (rx_p, ry_p), 4, (210, 155, 0), -1, cv2.LINE_AA)
-                        cv2.circle(panel, (rx_p, ry_p), 4, (60, 60, 60), 1, cv2.LINE_AA)
-                        # Posición DETECTADA proyectada (magenta)
-                        cv2.circle(panel, (dx_p, dy_p), 4, (110, 25, 220), -1, cv2.LINE_AA)
-                        cv2.circle(panel, (dx_p, dy_p), 4, (40, 40, 40), 1, cv2.LINE_AA)
-                        cv2.putText(
-                            panel,
-                            kpt_lbl,
-                            (dx_p + 5, dy_p - 4),
-                            cv2.FONT_HERSHEY_SIMPLEX,
-                            0.32,
-                            (95, 25, 165),
-                            1,
-                            cv2.LINE_AA,
-                        )
+                if h_p2f is not None and vt_f2p is not None:
+                    proj_all_px, valid_all = project_h(MODEL_VERTICES.astype(np.float64), h_p2f)
+                    in_frame = (
+                        valid_all
+                        & (proj_all_px[:, 0] >= 0.0)
+                        & (proj_all_px[:, 0] < float(fw))
+                        & (proj_all_px[:, 1] >= 0.0)
+                        & (proj_all_px[:, 1] < float(fh))
+                    )
+                    if np.any(in_frame):
+                        vis_idx = np.flatnonzero(in_frame)
+                        smooth_cm_2d = vt_f2p.transform_points(proj_all_px[vis_idx].astype(np.float32))
+                        for i_v, k_idx in enumerate(vis_idx):
+                            sx_m = float(smooth_cm_2d[i_v, 0]) / 100.0
+                            sy_m = float(smooth_cm_2d[i_v, 1]) / 100.0
+                            if not (np.isfinite(sx_m) and np.isfinite(sy_m)):
+                                continue
+                            sx_p = int(round(margin_x + float(np.clip(sx_m / length_m, 0.0, 1.0)) * pitch_w))
+                            sy_p = int(round(margin_top + float(np.clip(sy_m / width_m, 0.0, 1.0)) * pitch_h))
+                            cv2.circle(panel, (sx_p, sy_p), 4, (110, 25, 220), -1, cv2.LINE_AA)
+                            cv2.circle(panel, (sx_p, sy_p), 4, (40, 40, 40), 1, cv2.LINE_AA)
+                            cv2.putText(
+                                panel,
+                                MODEL_KEYPOINT_LABELS[k_idx],
+                                (sx_p + 5, sy_p - 4),
+                                cv2.FONT_HERSHEY_SIMPLEX,
+                                0.32,
+                                (95, 25, 165),
+                                1,
+                                cv2.LINE_AA,
+                            )
 
                 # Proyectar jugadores (pies: cx, y2) al plano 2D (estilo circular limpio con dorsal/ID centrado)
                 if vt_f2p is not None and p_list:
@@ -1016,10 +1019,10 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                     cv2.LINE_AA,
                 )
                 # Leyenda compacta de keypoints en el encabezado
-                cv2.circle(panel, (canvas_w - 235, 22), 4, (210, 155, 0), -1, cv2.LINE_AA)
-                cv2.putText(panel, "KPT Real", (canvas_w - 226, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (55, 60, 68), 1, cv2.LINE_AA)
-                cv2.circle(panel, (canvas_w - 150, 22), 4, (110, 25, 220), -1, cv2.LINE_AA)
-                cv2.putText(panel, "KPT Det", (canvas_w - 141, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (55, 60, 68), 1, cv2.LINE_AA)
+                cv2.circle(panel, (canvas_w - 245, 22), 4, (210, 155, 0), -1, cv2.LINE_AA)
+                cv2.putText(panel, "KPT Real", (canvas_w - 236, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (55, 60, 68), 1, cv2.LINE_AA)
+                cv2.circle(panel, (canvas_w - 158, 22), 4, (110, 25, 220), -1, cv2.LINE_AA)
+                cv2.putText(panel, "KPT Suav", (canvas_w - 149, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (55, 60, 68), 1, cv2.LINE_AA)
                 cv2.putText(
                     panel,
                     "105x68m",
