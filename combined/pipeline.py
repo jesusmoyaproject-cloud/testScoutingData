@@ -192,64 +192,125 @@ def _load_ball_csv(csv_path: Path, is_clean: bool) -> dict[int, dict[str, Any]]:
 
 def _detect_aerial_arcs(
     ball_by_f: dict[int, dict[str, Any]],
-    min_rise_px: float = 45.0,
-    min_vert_speed: float = 0.45,
-    min_dur: int = 20,
-    max_dur: int = 500,
-) -> list[tuple[int, int]]:
-    """Detecta parábolas aéreas en (cx, cy) para proyectar el balón en línea recta al suelo 2D."""
-    if len(ball_by_f) < min_dur:
+    fps: float = 30.0,
+    min_rise_px: float = 55.0,
+    min_vert_speed_px_s: float = 65.0,
+    min_total_speed_px_s: float = 90.0,
+    min_dur_s: float = 0.35,
+    max_dur_s: float = 3.2,
+    min_parabola_r2: float = 0.80,
+) -> list[tuple[int, int, str]]:
+    """
+    Detecta trayectorias aéreas reales del balón para proyectarlas en línea recta en 2D:
+      1) Parábolas cerradas (despegue -> ápice -> caída) validadas por velocidad vertical,
+         velocidad total y ajuste parabólico gravitacional (a > 0, R² >= min_parabola_r2),
+         evitando falsos positivos en conducciones o pases rasos largos.
+      2) Remates/despejes ascendentes abiertos (despegue rápido que sale del campo o
+         termina el track sin caer dentro de la cancha, ej. remates por encima del arco).
+    """
+    if len(ball_by_f) < 15:
         return []
 
+    eff_fps = max(float(fps), 15.0)
+    min_dur = max(10, int(round(min_dur_s * eff_fps)))
+    max_dur = max(40, int(round(max_dur_s * eff_fps)))
+    max_open_dur = max(30, int(round(2.5 * eff_fps)))
+    min_vert_speed = min_vert_speed_px_s / eff_fps
+    min_total_speed = min_total_speed_px_s / eff_fps
+    win = max(7, int(round(0.25 * eff_fps)))
+    max_run_gap = max(8, int(round(0.25 * eff_fps)))
+
     frames = sorted(ball_by_f.keys())
-    f_arr = np.array(frames, dtype=np.float64)
-    cy_arr = np.array([ball_by_f[f]["cy"] for f in frames], dtype=np.float64)
+    runs: list[list[int]] = [[frames[0]]]
+    for fr in frames[1:]:
+        if fr - runs[-1][-1] > max_run_gap:
+            runs.append([fr])
+        else:
+            runs[-1].append(fr)
 
-    all_f = np.arange(frames[0], frames[-1] + 1, dtype=np.float64)
-    cy_full = np.interp(all_f, f_arr, cy_arr)
+    arcs: list[tuple[int, int, str]] = []
     kernel = np.ones(9, dtype=np.float64) / 9.0
-    cy_smooth = np.convolve(np.pad(cy_full, 4, mode="edge"), kernel, mode="valid")
 
-    n = len(all_f)
-    win = 15
-    arcs: list[tuple[int, int]] = []
-    i = win
-    while i < n - win:
-        if cy_smooth[i] <= np.min(cy_smooth[i - win : i + win + 1]):
-            s = i - 1
-            while s > 0 and (i - s) < max_dur // 2:
-                if cy_smooth[s - 1] < cy_smooth[s] - 0.5 and (cy_smooth[s] - cy_smooth[i]) >= min_rise_px:
-                    look = max(0, s - 12)
-                    if np.max(cy_smooth[look:s]) <= cy_smooth[s] + 4.0:
+    for run in runs:
+        if len(run) < min_dur:
+            continue
+        f_arr = np.array(run, dtype=np.float64)
+        cx_arr = np.array([ball_by_f[f]["cx"] for f in run], dtype=np.float64)
+        cy_arr = np.array([ball_by_f[f]["cy"] for f in run], dtype=np.float64)
+        all_f = np.arange(run[0], run[-1] + 1, dtype=np.float64)
+        cx_full = np.interp(all_f, f_arr, cx_arr)
+        cy_full = np.interp(all_f, f_arr, cy_arr)
+        cx_smooth = np.convolve(np.pad(cx_full, 4, mode="edge"), kernel, mode="valid")
+        cy_smooth = np.convolve(np.pad(cy_full, 4, mode="edge"), kernel, mode="valid")
+        n = len(all_f)
+
+        # 1) Parábolas cerradas (subida + bajada bajo gravedad)
+        i = win
+        while i < n - win:
+            if cy_smooth[i] <= np.min(cy_smooth[i - win : i + win + 1]):
+                s = i - 1
+                while s > 0 and (i - s) < max_dur // 2:
+                    if cy_smooth[s - 1] < cy_smooth[s] - 0.3 and (cy_smooth[s] - cy_smooth[i]) >= min_rise_px:
                         break
-                s -= 1
+                    s -= 1
 
-            e = i + 1
-            while e < n - 1 and (e - i) < max_dur // 2:
-                if cy_smooth[e + 1] < cy_smooth[e] - 0.5 and (cy_smooth[e] - cy_smooth[i]) >= min_rise_px:
-                    look = min(n, e + 13)
-                    if np.max(cy_smooth[e + 1 : look]) <= cy_smooth[e] + 4.0:
+                e = i + 1
+                while e < n - 1 and (e - i) < max_dur // 2:
+                    if cy_smooth[e + 1] < cy_smooth[e] - 0.3 and (cy_smooth[e] - cy_smooth[i]) >= min_rise_px:
                         break
-                e += 1
+                    e += 1
 
-            f_start, f_apex, f_end = int(all_f[s]), int(all_f[i]), int(all_f[e])
-            dur = f_end - f_start
-            rise_up = float(cy_smooth[s] - cy_smooth[i])
-            drop_down = float(cy_smooth[e] - cy_smooth[i])
-            if (
-                min_dur <= dur <= max_dur
-                and rise_up >= min_rise_px
-                and drop_down >= min_rise_px
-                and (rise_up / max(1, f_apex - f_start)) >= min_vert_speed
-                and (drop_down / max(1, f_end - f_apex)) >= min_vert_speed
-            ):
-                near_s = min(frames, key=lambda fr: abs(fr - f_start))
-                near_e = min(frames, key=lambda fr: abs(fr - f_end))
-                if near_e > near_s and (not arcs or near_s >= arcs[-1][1]):
-                    arcs.append((near_s, near_e))
-                    i = e + win
-                    continue
-        i += 1
+                dur = e - s
+                rise_up = float(cy_smooth[s] - cy_smooth[i])
+                drop_down = float(cy_smooth[e] - cy_smooth[i])
+                if (
+                    min_dur <= dur <= max_dur
+                    and rise_up >= min_rise_px
+                    and drop_down >= min_rise_px
+                    and (rise_up / max(1, i - s)) >= min_vert_speed
+                    and (drop_down / max(1, e - i)) >= min_vert_speed
+                ):
+                    t = np.arange(dur + 1, dtype=np.float64)
+                    seg_y = cy_smooth[s : e + 1]
+                    coeffs = np.polyfit(t, seg_y, 2)
+                    pred_y = np.polyval(coeffs, t)
+                    ss_res = float(np.sum((seg_y - pred_y) ** 2))
+                    ss_tot = float(np.sum((seg_y - np.mean(seg_y)) ** 2))
+                    r2 = 1.0 - ss_res / max(ss_tot, 1e-6)
+                    med_spd = float(np.median(np.hypot(np.diff(cx_smooth[s : e + 1]), np.diff(cy_smooth[s : e + 1]))))
+                    if coeffs[0] > 0.0 and r2 >= min_parabola_r2 and med_spd >= min_total_speed:
+                        f_start, f_end = int(all_f[s]), int(all_f[e])
+                        near_s = min(run, key=lambda fr: abs(fr - f_start))
+                        near_e = min(run, key=lambda fr: abs(fr - f_end))
+                        if near_e > near_s and (not arcs or near_s >= arcs[-1][1]):
+                            arcs.append((near_s, near_e, "closed"))
+                            i = e + win
+                            continue
+            i += 1
+
+        # 2) Remates/despejes ascendentes abiertos al final del segmento (salen por encima del arco/campo)
+        end_idx = n - 1
+        s = end_idx - 1
+        while s > 0 and (end_idx - s) < max_open_dur:
+            step_dy = cy_smooth[s] - cy_smooth[s + 1]
+            step_spd = float(np.hypot(cx_smooth[s + 1] - cx_smooth[s], cy_smooth[s + 1] - cy_smooth[s]))
+            if step_dy < -0.5 or (step_spd < min_total_speed * 0.5 and (cy_smooth[s] - cy_smooth[end_idx]) >= min_rise_px + 5.0):
+                break
+            s -= 1
+
+        dur_open = end_idx - s
+        rise_open = float(cy_smooth[s] - cy_smooth[end_idx])
+        if min_dur <= dur_open <= max_open_dur and rise_open >= min_rise_px + 5.0:
+            v_up = rise_open / max(1, dur_open)
+            med_spd = float(np.median(np.hypot(np.diff(cx_smooth[s : end_idx + 1]), np.diff(cy_smooth[s : end_idx + 1]))))
+            if v_up >= (50.0 / eff_fps) and med_spd >= (130.0 / eff_fps):
+                f_start, f_end = int(all_f[s]), int(all_f[end_idx])
+                near_s = min(run, key=lambda fr: abs(fr - f_start))
+                near_e = min(run, key=lambda fr: abs(fr - f_end))
+                if near_e > near_s and not any(not (near_e < a[0] or near_s > a[1]) for a in arcs):
+                    arcs.append((near_s, near_e, "open_shot"))
+
+    arcs.sort(key=lambda item: item[0])
     return arcs
 
 
@@ -265,12 +326,13 @@ def _project_px_to_m(vt_f2p: Optional[ViewTransformer], x_px: float, y_px: float
 def _flatten_ball_for_2d(
     ball_by_f: dict[int, dict[str, Any]],
     f2p_by_frame: dict[int, Optional[ViewTransformer]],
-) -> tuple[dict[int, dict[str, Any]], list[tuple[int, int]]]:
-    """Proyecta parábolas aéreas en línea recta sobre el plano 2D (en metros si hay H)."""
-    arcs = _detect_aerial_arcs(ball_by_f)
+    fps: float = 30.0,
+) -> tuple[dict[int, dict[str, Any]], list[tuple[int, int, str]]]:
+    """Proyecta parábolas aéreas (cerradas y remates abiertos) en línea recta sobre el plano 2D."""
+    arcs = _detect_aerial_arcs(ball_by_f, fps=fps)
     proj: dict[int, dict[str, Any]] = {f: dict(v, z_norm=0.0, pitch_m=None) for f, v in ball_by_f.items()}
 
-    for f_start, f_end in arcs:
+    for f_start, f_end, arc_kind in arcs:
         b0, b1 = ball_by_f[f_start], ball_by_f[f_end]
         p0_m = _project_px_to_m(f2p_by_frame.get(f_start), b0["cx"], b0["cy"])
         p1_m = _project_px_to_m(f2p_by_frame.get(f_end), b1["cx"], b1["cy"])
@@ -279,7 +341,7 @@ def _flatten_ball_for_2d(
         span = max(1, f_end - f_start)
         for f in range(f_start, f_end + 1):
             u = (f - f_start) / span
-            z_norm = 4.0 * u * (1.0 - u)
+            z_norm = float(u) if arc_kind == "open_shot" else float(4.0 * u * (1.0 - u))
             base_b = ball_by_f.get(f, b0)
             entry = dict(base_b, source="aerial_proj", z_norm=z_norm, pitch_m=None)
             if both_m_valid:
@@ -806,7 +868,8 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
         else:
             f2p_by_frame[fr] = None
 
-    ball_2d_by_f, detected_arcs = _flatten_ball_for_2d(ball_by_f, f2p_by_frame)
+    eff_fps = float(max(1.0, (video_info.fps / stride) if video_info.fps else 30.0))
+    ball_2d_by_f, detected_arcs = _flatten_ball_for_2d(ball_by_f, f2p_by_frame, fps=eff_fps)
     print(f"[COMBINED] Parábolas aéreas proyectadas al suelo 2D ({len(detected_arcs)}): {detected_arcs}", flush=True)
 
     # =========================================================================
