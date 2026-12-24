@@ -48,6 +48,7 @@ from homography.pitch_config import (
 from homography.ptz_pipeline import FrameKeypointDetections, solve_ptz_homography_sequence
 from homography.stabilizer import OpticalFlowEMAStabilizer
 from player.postprocess import run_player_postprocess
+from player.team_classifier import TeamColorClassifier, fit_team_classifier_from_video
 
 
 def _draw_pitch_lines_2d(
@@ -192,19 +193,22 @@ def _load_ball_csv(csv_path: Path, is_clean: bool) -> dict[int, dict[str, Any]]:
 
 def _detect_aerial_arcs(
     ball_by_f: dict[int, dict[str, Any]],
+    f2p_by_frame: Optional[dict[int, Optional[ViewTransformer]]] = None,
     fps: float = 30.0,
-    min_rise_px: float = 55.0,
-    min_vert_speed_px_s: float = 65.0,
-    min_total_speed_px_s: float = 90.0,
-    min_dur_s: float = 0.35,
-    max_dur_s: float = 3.2,
-    min_parabola_r2: float = 0.80,
+    min_rise_px: float = 28.0,
+    min_vert_speed_px_s: float = 28.0,
+    min_total_speed_px_s: float = 50.0,
+    min_dur_s: float = 0.30,
+    max_dur_s: float = 3.8,
+    min_parabola_r2: float = 0.62,
+    min_pitch_dist_m: float = 5.0,
+    min_pitch_bow_y_m: float = 2.5,
 ) -> list[tuple[int, int, str]]:
     """
     Detecta trayectorias aéreas reales del balón para proyectarlas en línea recta en 2D:
-      1) Parábolas cerradas (despegue -> ápice -> caída) validadas por velocidad vertical,
-         velocidad total y ajuste parabólico gravitacional (a > 0, R² >= min_parabola_r2),
-         evitando falsos positivos en conducciones o pases rasos largos.
+      1) Parábolas cerradas (despegue -> ápice -> caída) validadas conjuntamente en espacio
+         imagen (ajuste parabólico a > 0, R² >= min_parabola_r2) y en plano 2D (desplazamiento
+         >= min_pitch_dist_m y arqueo por perspectiva hacia la banda superior >= min_pitch_bow_y_m).
       2) Remates/despejes ascendentes abiertos (despegue rápido que sale del campo o
          termina el track sin caer dentro de la cancha, ej. remates por encima del arco).
     """
@@ -218,7 +222,7 @@ def _detect_aerial_arcs(
     min_vert_speed = min_vert_speed_px_s / eff_fps
     min_total_speed = min_total_speed_px_s / eff_fps
     win = max(7, int(round(0.25 * eff_fps)))
-    max_run_gap = max(8, int(round(0.25 * eff_fps)))
+    max_run_gap = max(12, int(round(0.35 * eff_fps)))
 
     frames = sorted(ball_by_f.keys())
     runs: list[list[int]] = [[frames[0]]]
@@ -244,19 +248,36 @@ def _detect_aerial_arcs(
         cy_smooth = np.convolve(np.pad(cy_full, 4, mode="edge"), kernel, mode="valid")
         n = len(all_f)
 
+        # Proyección cruda en metros (si hay H) para medir el arqueo 2D por altura Z > 0
+        px_m_full: Optional[np.ndarray] = None
+        py_m_full: Optional[np.ndarray] = None
+        if f2p_by_frame is not None:
+            valid_f_m: list[float] = []
+            valid_x_m: list[float] = []
+            valid_y_m: list[float] = []
+            for f in run:
+                pm = _project_px_to_m(f2p_by_frame.get(f), ball_by_f[f]["cx"], ball_by_f[f]["cy"])
+                if pm is not None:
+                    valid_f_m.append(float(f))
+                    valid_x_m.append(float(pm[0]))
+                    valid_y_m.append(float(pm[1]))
+            if len(valid_f_m) >= 5:
+                px_m_full = np.interp(all_f, np.array(valid_f_m), np.array(valid_x_m))
+                py_m_full = np.interp(all_f, np.array(valid_f_m), np.array(valid_y_m))
+
         # 1) Parábolas cerradas (subida + bajada bajo gravedad)
         i = win
         while i < n - win:
             if cy_smooth[i] <= np.min(cy_smooth[i - win : i + win + 1]):
                 s = i - 1
                 while s > 0 and (i - s) < max_dur // 2:
-                    if cy_smooth[s - 1] < cy_smooth[s] - 0.3 and (cy_smooth[s] - cy_smooth[i]) >= min_rise_px:
+                    if cy_smooth[s - 1] < cy_smooth[s] - 0.15 and (cy_smooth[s] - cy_smooth[i]) >= min_rise_px:
                         break
                     s -= 1
 
                 e = i + 1
                 while e < n - 1 and (e - i) < max_dur // 2:
-                    if cy_smooth[e + 1] < cy_smooth[e] - 0.3 and (cy_smooth[e] - cy_smooth[i]) >= min_rise_px:
+                    if cy_smooth[e + 1] < cy_smooth[e] - 0.15 and (cy_smooth[e] - cy_smooth[i]) >= min_rise_px:
                         break
                     e += 1
 
@@ -278,7 +299,16 @@ def _detect_aerial_arcs(
                     ss_tot = float(np.sum((seg_y - np.mean(seg_y)) ** 2))
                     r2 = 1.0 - ss_res / max(ss_tot, 1e-6)
                     med_spd = float(np.median(np.hypot(np.diff(cx_smooth[s : e + 1]), np.diff(cy_smooth[s : e + 1]))))
-                    if coeffs[0] > 0.0 and r2 >= min_parabola_r2 and med_spd >= min_total_speed:
+
+                    pitch_ok = True
+                    if px_m_full is not None and py_m_full is not None:
+                        dist_m = float(np.hypot(px_m_full[e] - px_m_full[s], py_m_full[e] - py_m_full[s]))
+                        u = t / float(dur)
+                        lin_y = py_m_full[s] + u * (py_m_full[e] - py_m_full[s])
+                        bow_y_m = float(np.min(py_m_full[s : e + 1] - lin_y))
+                        pitch_ok = (dist_m >= min_pitch_dist_m) and (bow_y_m <= -min_pitch_bow_y_m)
+
+                    if coeffs[0] > 0.0 and r2 >= min_parabola_r2 and med_spd >= min_total_speed and pitch_ok:
                         f_start, f_end = int(all_f[s]), int(all_f[e])
                         near_s = min(run, key=lambda fr: abs(fr - f_start))
                         near_e = min(run, key=lambda fr: abs(fr - f_end))
@@ -294,13 +324,13 @@ def _detect_aerial_arcs(
         while s > 0 and (end_idx - s) < max_open_dur:
             step_dy = cy_smooth[s] - cy_smooth[s + 1]
             step_spd = float(np.hypot(cx_smooth[s + 1] - cx_smooth[s], cy_smooth[s + 1] - cy_smooth[s]))
-            if step_dy < -0.5 or (step_spd < min_total_speed * 0.5 and (cy_smooth[s] - cy_smooth[end_idx]) >= min_rise_px + 5.0):
+            if step_dy < -0.5 or (step_spd < min_total_speed * 0.5 and (cy_smooth[s] - cy_smooth[end_idx]) >= 60.0):
                 break
             s -= 1
 
         dur_open = end_idx - s
         rise_open = float(cy_smooth[s] - cy_smooth[end_idx])
-        if min_dur <= dur_open <= max_open_dur and rise_open >= min_rise_px + 5.0:
+        if min_dur <= dur_open <= max_open_dur and rise_open >= 60.0:
             v_up = rise_open / max(1, dur_open)
             med_spd = float(np.median(np.hypot(np.diff(cx_smooth[s : end_idx + 1]), np.diff(cy_smooth[s : end_idx + 1]))))
             if v_up >= (50.0 / eff_fps) and med_spd >= (130.0 / eff_fps):
@@ -329,7 +359,7 @@ def _flatten_ball_for_2d(
     fps: float = 30.0,
 ) -> tuple[dict[int, dict[str, Any]], list[tuple[int, int, str]]]:
     """Proyecta parábolas aéreas (cerradas y remates abiertos) en línea recta sobre el plano 2D."""
-    arcs = _detect_aerial_arcs(ball_by_f, fps=fps)
+    arcs = _detect_aerial_arcs(ball_by_f, f2p_by_frame=f2p_by_frame, fps=fps)
     proj: dict[int, dict[str, Any]] = {f: dict(v, z_norm=0.0, pitch_m=None) for f, v in ball_by_f.items()}
 
     for f_start, f_end, arc_kind in arcs:
@@ -872,6 +902,11 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
     ball_2d_by_f, detected_arcs = _flatten_ball_for_2d(ball_by_f, f2p_by_frame, fps=eff_fps)
     print(f"[COMBINED] Parábolas aéreas proyectadas al suelo 2D ({len(detected_arcs)}): {detected_arcs}", flush=True)
 
+    print("[COMBINED] Clasificando equipos por color de camiseta (CIELAB + K-Means)...", flush=True)
+    team_clf = fit_team_classifier_from_video(video_path, players_by_f, max_sample_frames=80)
+    team_a_bgr, team_b_bgr = team_clf.get_team_colors()
+    print(f"[COMBINED] Colores de equipo detectados (BGR): Equipo A={team_a_bgr} | Equipo B={team_b_bgr}", flush=True)
+
     # =========================================================================
     # PROYECCIÓN 2D + RENDER FINAL (ThreadedOpenCVReader + ThreadedVideoWriter)
     # =========================================================================
@@ -909,7 +944,7 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
             w_proj = csv.writer(f_proj)
             w_proj.writerow([
                 "frame", "entity_type", "track_id", "class_id", "source",
-                "confidence", "det_x_px", "det_y_px", "pitch_x_m", "pitch_y_m", "homography_valid",
+                "confidence", "det_x_px", "det_y_px", "pitch_x_m", "pitch_y_m", "homography_valid", "team_id",
             ])
 
             last_kpt_det: Optional[FrameKeypointDetections] = None
@@ -986,7 +1021,7 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                                 cv2.LINE_AA,
                             )
 
-                # Proyectar jugadores (pies: cx, y2) al plano 2D (estilo circular limpio con dorsal/ID centrado)
+                # Proyectar jugadores (pies: cx, y2) al plano 2D con color real de camiseta por equipo
                 if vt_f2p is not None and p_list:
                     feet_px = np.array([[p["cx"], p["foot_y"]] for p in p_list], dtype=np.float32)
                     pts_m = vt_f2p.transform_points(feet_px) / 100.0
@@ -994,22 +1029,30 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                         if not (np.isfinite(xm) and np.isfinite(ym)):
                             continue
                         projected_players += 1
+                        assign = team_clf.classify_player(
+                            track_id=int(p["track_id"]),
+                            class_id=int(p["class_id"]),
+                            frame_bgr=frame,
+                            x1=float(p["x1"]),
+                            y1=float(p["y1"]),
+                            x2=float(p["x2"]),
+                            y2=float(p["y2"]),
+                        )
                         w_proj.writerow([
                             frame_idx, "player", p["track_id"], p["class_id"], p["source"],
                             f"{p['confidence']:.4f}", f"{p['cx']:.2f}", f"{p['foot_y']:.2f}",
-                            f"{xm:.2f}", f"{ym:.2f}", True,
+                            f"{xm:.2f}", f"{ym:.2f}", True, assign.team_id,
                         ])
                         nx = float(np.clip(xm / length_m, 0.0, 1.0))
                         ny = float(np.clip(ym / width_m, 0.0, 1.0))
                         px = int(round(margin_x + nx * pitch_w))
                         py = int(round(margin_top + ny * pitch_h))
-                        col = _color_for_player(p["class_id"], p["track_id"])
+                        col = assign.color_bgr
                         cv2.circle(panel, (px, py), 9, col, -1, cv2.LINE_AA)
                         cv2.circle(panel, (px, py), 9, (50, 50, 50), 1, cv2.LINE_AA)
                         if p["track_id"] >= 0:
                             tid_str = str(p["track_id"])
                             (tw, th), _ = cv2.getTextSize(tid_str, cv2.FONT_HERSHEY_SIMPLEX, 0.34, 1)
-                            # Elegir texto oscuro o blanco según luminancia del círculo
                             lum = 0.114 * col[0] + 0.587 * col[1] + 0.299 * col[2]
                             txt_col = (25, 25, 25) if lum > 155 else (255, 255, 255)
                             cv2.putText(
@@ -1046,7 +1089,7 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                         w_proj.writerow([
                             frame_idx, "ball", 0, 0, b_2d["source"],
                             f"{b_2d['confidence']:.4f}", f"{b_2d['cx']:.2f}", f"{b_2d['cy']:.2f}",
-                            f"{b_m[0]:.2f}", f"{b_m[1]:.2f}", h_valid,
+                            f"{b_m[0]:.2f}", f"{b_m[1]:.2f}", h_valid, -1,
                         ])
                         bx = int(round(margin_x + float(np.clip(b_m[0] / length_m, 0.0, 1.0)) * pitch_w))
                         by = int(round(margin_top + float(np.clip(b_m[1] / width_m, 0.0, 1.0)) * pitch_h))
@@ -1059,16 +1102,16 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                         panel,
                         ball_trail[i - 1],
                         ball_trail[i],
-                        (int(60 * alpha), int(210 * alpha), int(255 * alpha)),
+                        (0, int(195 + 40 * alpha), 255),
                         2,
                         cv2.LINE_AA,
                     )
                 if ball_trail and ball_drawn:
                     z_norm = float(b_2d.get("z_norm", 0.0)) if b_2d is not None else 0.0
-                    radius = int(round(5 + 3 * z_norm))
-                    b_col = (0, 165, 255) if ball_status == "aerial_proj" else (30, 30, 30)
-                    cv2.circle(panel, ball_trail[-1], radius, b_col, -1, cv2.LINE_AA)
-                    cv2.circle(panel, ball_trail[-1], radius + 1, (255, 255, 255), 1, cv2.LINE_AA)
+                    radius = int(round(6 + 3 * z_norm))
+                    # El balón se pinta siempre amarillo en el plano 2D con borde oscuro nítido
+                    cv2.circle(panel, ball_trail[-1], radius, (0, 235, 255), -1, cv2.LINE_AA)
+                    cv2.circle(panel, ball_trail[-1], radius, (30, 30, 30), 1, cv2.LINE_AA)
 
                 h_txt = "H: OK" if h_valid else "H: N/A"
                 cv2.putText(
@@ -1076,22 +1119,28 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                     f"Jugadores: {len(p_list)} | Balon: {ball_status} | {h_txt}",
                     (14, 27),
                     cv2.FONT_HERSHEY_SIMPLEX,
-                    0.48,
+                    0.46,
                     (40, 45, 52),
                     1,
                     cv2.LINE_AA,
                 )
-                # Leyenda compacta de keypoints en el encabezado
+                # Leyenda compacta de equipos y keypoints en el encabezado
+                cv2.circle(panel, (canvas_w - 355, 22), 5, team_a_bgr, -1, cv2.LINE_AA)
+                cv2.circle(panel, (canvas_w - 355, 22), 5, (50, 50, 50), 1, cv2.LINE_AA)
+                cv2.putText(panel, "Eq A", (canvas_w - 346, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (55, 60, 68), 1, cv2.LINE_AA)
+                cv2.circle(panel, (canvas_w - 305, 22), 5, team_b_bgr, -1, cv2.LINE_AA)
+                cv2.circle(panel, (canvas_w - 305, 22), 5, (50, 50, 50), 1, cv2.LINE_AA)
+                cv2.putText(panel, "Eq B", (canvas_w - 296, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (55, 60, 68), 1, cv2.LINE_AA)
                 cv2.circle(panel, (canvas_w - 245, 22), 4, (210, 155, 0), -1, cv2.LINE_AA)
-                cv2.putText(panel, "KPT Real", (canvas_w - 236, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (55, 60, 68), 1, cv2.LINE_AA)
-                cv2.circle(panel, (canvas_w - 158, 22), 4, (110, 25, 220), -1, cv2.LINE_AA)
-                cv2.putText(panel, "KPT Suav", (canvas_w - 149, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (55, 60, 68), 1, cv2.LINE_AA)
+                cv2.putText(panel, "KPT Real", (canvas_w - 236, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (55, 60, 68), 1, cv2.LINE_AA)
+                cv2.circle(panel, (canvas_w - 160, 22), 4, (110, 25, 220), -1, cv2.LINE_AA)
+                cv2.putText(panel, "KPT Suav", (canvas_w - 151, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (55, 60, 68), 1, cv2.LINE_AA)
                 cv2.putText(
                     panel,
                     "105x68m",
                     (canvas_w - 72, 26),
                     cv2.FONT_HERSHEY_SIMPLEX,
-                    0.38,
+                    0.36,
                     (120, 125, 132),
                     1,
                     cv2.LINE_AA,
