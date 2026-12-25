@@ -199,7 +199,7 @@ def _detect_aerial_arcs(
     min_vert_speed_px_s: float = 28.0,
     min_total_speed_px_s: float = 50.0,
     min_dur_s: float = 0.30,
-    max_dur_s: float = 5.2,
+    max_dur_s: float = 7.5,
     min_parabola_r2: float = 0.62,
     min_pitch_dist_m: float = 5.0,
     min_pitch_bow_y_m: float = 2.5,
@@ -219,7 +219,7 @@ def _detect_aerial_arcs(
     eff_fps = max(float(fps), 15.0)
     min_dur = max(10, int(round(min_dur_s * eff_fps)))
     max_dur = max(60, int(round(max_dur_s * eff_fps)))
-    max_half = max(40, int(round(3.0 * eff_fps)))
+    max_half = max(40, int(round(4.0 * eff_fps)))
     max_open_dur = max(30, int(round(2.5 * eff_fps)))
     max_stitch_gap = max(25, int(round(2.5 * eff_fps)))
     min_vert_speed = min_vert_speed_px_s / eff_fps
