@@ -199,26 +199,29 @@ def _detect_aerial_arcs(
     min_vert_speed_px_s: float = 28.0,
     min_total_speed_px_s: float = 50.0,
     min_dur_s: float = 0.30,
-    max_dur_s: float = 3.8,
+    max_dur_s: float = 5.2,
     min_parabola_r2: float = 0.62,
     min_pitch_dist_m: float = 5.0,
     min_pitch_bow_y_m: float = 2.5,
 ) -> list[tuple[int, int, str]]:
     """
     Detecta trayectorias aéreas reales del balón para proyectarlas en línea recta en 2D:
-      1) Parábolas cerradas (despegue -> ápice -> caída) validadas conjuntamente en espacio
-         imagen (ajuste parabólico a > 0, R² >= min_parabola_r2) y en plano 2D (desplazamiento
-         >= min_pitch_dist_m y arqueo por perspectiva hacia la banda superior >= min_pitch_bow_y_m).
-      2) Remates/despejes ascendentes abiertos (despegue rápido que sale del campo o
-         termina el track sin caer dentro de la cancha, ej. remates por encima del arco).
+      0) Parábolas divididas en el ápice (`stitched_parabola`): cuando el balón sube hacia
+         las gradas, se pierde temporalmente y reaparece cayendo; une despegue -> aterrizaje
+         en una sola línea recta 2D sin arquear hacia la banda superior.
+      1) Parábolas cerradas dentro de un tramo continuo (`closed`) validadas por ajuste
+         parabólico gravitacional (a > 0, R² >= min_parabola_r2) y arqueo 2D.
+      2) Remates/despejes ascendentes abiertos (`open_shot`) que salen del campo sin caer.
     """
     if len(ball_by_f) < 15:
         return []
 
     eff_fps = max(float(fps), 15.0)
     min_dur = max(10, int(round(min_dur_s * eff_fps)))
-    max_dur = max(40, int(round(max_dur_s * eff_fps)))
+    max_dur = max(60, int(round(max_dur_s * eff_fps)))
+    max_half = max(40, int(round(3.0 * eff_fps)))
     max_open_dur = max(30, int(round(2.5 * eff_fps)))
+    max_stitch_gap = max(25, int(round(2.5 * eff_fps)))
     min_vert_speed = min_vert_speed_px_s / eff_fps
     min_total_speed = min_total_speed_px_s / eff_fps
     win = max(7, int(round(0.25 * eff_fps)))
@@ -232,12 +235,9 @@ def _detect_aerial_arcs(
         else:
             runs[-1].append(fr)
 
-    arcs: list[tuple[int, int, str]] = []
     kernel = np.ones(9, dtype=np.float64) / 9.0
-
+    run_info: list[tuple[list[int], np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]] = []
     for run in runs:
-        if len(run) < min_dur:
-            continue
         f_arr = np.array(run, dtype=np.float64)
         cx_arr = np.array([ball_by_f[f]["cx"] for f in run], dtype=np.float64)
         cy_arr = np.array([ball_by_f[f]["cy"] for f in run], dtype=np.float64)
@@ -246,9 +246,7 @@ def _detect_aerial_arcs(
         cy_full = np.interp(all_f, f_arr, cy_arr)
         cx_smooth = np.convolve(np.pad(cx_full, 4, mode="edge"), kernel, mode="valid")
         cy_smooth = np.convolve(np.pad(cy_full, 4, mode="edge"), kernel, mode="valid")
-        n = len(all_f)
 
-        # Proyección cruda en metros (si hay H) para medir el arqueo 2D por altura Z > 0
         px_m_full: Optional[np.ndarray] = None
         py_m_full: Optional[np.ndarray] = None
         if f2p_by_frame is not None:
@@ -265,18 +263,60 @@ def _detect_aerial_arcs(
                 px_m_full = np.interp(all_f, np.array(valid_f_m), np.array(valid_x_m))
                 py_m_full = np.interp(all_f, np.array(valid_f_m), np.array(valid_y_m))
 
-        # 1) Parábolas cerradas (subida + bajada bajo gravedad)
+        run_info.append((run, all_f, cx_smooth, cy_smooth, px_m_full, py_m_full))
+
+    arcs: list[tuple[int, int, str]] = []
+
+    # 0) Unir parábolas partidas en el ápice (tramo k termina subiendo -> hueco -> tramo k+1 empieza cayendo)
+    for r_i in range(len(run_info) - 1):
+        run1, af1, _, cy1, _, _ = run_info[r_i]
+        run2, af2, _, cy2, _, _ = run_info[r_i + 1]
+        gap = int(run2[0] - run1[-1])
+        if gap > max_stitch_gap or len(af1) < min_dur or len(af2) < min_dur:
+            continue
+
+        n1 = len(af1)
+        s1 = n1 - 1
+        while s1 > 0 and (n1 - 1 - s1) < max_half:
+            if cy1[s1 - 1] < cy1[s1] - 0.15 and (cy1[s1] - cy1[-1]) >= 45.0:
+                break
+            s1 -= 1
+        rise1 = float(cy1[s1] - cy1[-1])
+
+        n2 = len(af2)
+        e2 = 0
+        while e2 < n2 - 1 and e2 < max_half:
+            if cy2[e2 + 1] < cy2[e2] - 0.15 and (cy2[e2] - cy2[0]) >= 45.0:
+                break
+            e2 += 1
+        drop2 = float(cy2[e2] - cy2[0])
+
+        if rise1 >= 45.0 and drop2 >= 45.0:
+            v1 = rise1 / max(1, n1 - 1 - s1)
+            v2 = drop2 / max(1, e2)
+            if v1 >= min_vert_speed and v2 >= min_vert_speed:
+                fs = min(run1, key=lambda fr: abs(fr - int(af1[s1])))
+                fe = min(run2, key=lambda fr: abs(fr - int(af2[e2])))
+                if fe > fs and not any(not (fe < a[0] or fs > a[1]) for a in arcs):
+                    arcs.append((fs, fe, "stitched_parabola"))
+
+    # 1) Parábolas cerradas y remates abiertos dentro de cada tramo continuo
+    for run, all_f, cx_smooth, cy_smooth, px_m_full, py_m_full in run_info:
+        n = len(all_f)
+        if n < min_dur:
+            continue
+
         i = win
         while i < n - win:
             if cy_smooth[i] <= np.min(cy_smooth[i - win : i + win + 1]):
                 s = i - 1
-                while s > 0 and (i - s) < max_dur // 2:
+                while s > 0 and (i - s) < max_half:
                     if cy_smooth[s - 1] < cy_smooth[s] - 0.15 and (cy_smooth[s] - cy_smooth[i]) >= min_rise_px:
                         break
                     s -= 1
 
                 e = i + 1
-                while e < n - 1 and (e - i) < max_dur // 2:
+                while e < n - 1 and (e - i) < max_half:
                     if cy_smooth[e + 1] < cy_smooth[e] - 0.15 and (cy_smooth[e] - cy_smooth[i]) >= min_rise_px:
                         break
                     e += 1
@@ -312,7 +352,7 @@ def _detect_aerial_arcs(
                         f_start, f_end = int(all_f[s]), int(all_f[e])
                         near_s = min(run, key=lambda fr: abs(fr - f_start))
                         near_e = min(run, key=lambda fr: abs(fr - f_end))
-                        if near_e > near_s and (not arcs or near_s >= arcs[-1][1]):
+                        if near_e > near_s and not any(not (near_e < a[0] or near_s > a[1]) for a in arcs):
                             arcs.append((near_s, near_e, "closed"))
                             i = e + win
                             continue
