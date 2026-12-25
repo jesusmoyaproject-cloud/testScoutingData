@@ -397,15 +397,40 @@ def _flatten_ball_for_2d(
     ball_by_f: dict[int, dict[str, Any]],
     f2p_by_frame: dict[int, Optional[ViewTransformer]],
     fps: float = 30.0,
+    cam_pos_cm: Optional[np.ndarray] = None,
+    approx_focal_px: float = 1500.0,
 ) -> tuple[dict[int, dict[str, Any]], list[tuple[int, int, str]]]:
-    """Proyecta parábolas aéreas (cerradas y remates abiertos) en línea recta sobre el plano 2D."""
+    """
+    Proyecta parábolas aéreas (cerradas, partidas en ápice y remates abiertos) en línea recta 2D.
+    Para `open_shot`, corrige el paralaje de altura Z > 0 usando la posición 3D de cámara (Xc, Yc, Zc)
+    para que la trayectoria 2D apunte hacia la dirección real (ej. el arco) y no hacia el córner.
+    """
     arcs = _detect_aerial_arcs(ball_by_f, f2p_by_frame=f2p_by_frame, fps=fps)
-    proj: dict[int, dict[str, Any]] = {f: dict(v, z_norm=0.0, pitch_m=None) for f, v in ball_by_f.items()}
+    proj: dict[int, dict[str, Any]] = {f: dict(v, z_norm=0.0, pitch_m=None, arc_id=-1) for f, v in ball_by_f.items()}
 
-    for f_start, f_end, arc_kind in arcs:
+    cam_m = (np.asarray(cam_pos_cm, dtype=np.float64) / 100.0) if cam_pos_cm is not None else np.array([52.5, 105.0, 20.0])
+
+    for arc_idx, (f_start, f_end, arc_kind) in enumerate(arcs):
         b0, b1 = ball_by_f[f_start], ball_by_f[f_end]
         p0_m = _project_px_to_m(f2p_by_frame.get(f_start), b0["cx"], b0["cy"])
         p1_m = _project_px_to_m(f2p_by_frame.get(f_end), b1["cx"], b1["cy"])
+
+        # En remates abiertos (open_shot), el balón en f_end sigue alto (Z > 0):
+        # compensar el paralaje de altura proyectando el rayo de vuelta a la altura física Z_end.
+        if arc_kind == "open_shot" and p0_m is not None and p1_m is not None and cam_m[2] > 3.0:
+            rise_px = max(0.0, float(b0["cy"]) - float(b1["cy"]))
+            dist_cam_m = float(np.linalg.norm([float(p0_m[0]) - cam_m[0], float(p0_m[1]) - cam_m[1], -cam_m[2]]))
+            z_est_m = float(np.clip(rise_px * dist_cam_m / max(approx_focal_px, 400.0), 2.0, min(9.5, 0.42 * cam_m[2])))
+            alpha = z_est_m / float(cam_m[2])
+            p1_corr = np.array(
+                [
+                    (1.0 - alpha) * float(p1_m[0]) + alpha * float(cam_m[0]),
+                    (1.0 - alpha) * float(p1_m[1]) + alpha * float(cam_m[1]),
+                ],
+                dtype=np.float32,
+            )
+            p1_m = p1_corr
+
         both_m_valid = p0_m is not None and p1_m is not None
 
         span = max(1, f_end - f_start)
@@ -413,7 +438,7 @@ def _flatten_ball_for_2d(
             u = (f - f_start) / span
             z_norm = float(u) if arc_kind == "open_shot" else float(4.0 * u * (1.0 - u))
             base_b = ball_by_f.get(f, b0)
-            entry = dict(base_b, source="aerial_proj", z_norm=z_norm, pitch_m=None)
+            entry = dict(base_b, source="aerial_proj", z_norm=z_norm, pitch_m=None, arc_id=arc_idx)
             if both_m_valid:
                 xm = float(p0_m[0] + u * (p1_m[0] - p0_m[0]))
                 ym = float(p0_m[1] + u * (p1_m[1] - p0_m[1]))
@@ -424,6 +449,42 @@ def _flatten_ball_for_2d(
             proj[f] = entry
 
     return proj, arcs
+
+
+def _draw_aerial_drop_lines(
+    annotated: np.ndarray,
+    aerial_trail_px: list[tuple[tuple[float, float], tuple[float, float]]],
+) -> None:
+    """Dibuja líneas verticales verdes desde el balón aéreo hasta su sombra en el césped (estilo broadcast 3D)."""
+    if not aerial_trail_px:
+        return
+
+    n = len(aerial_trail_px)
+    # Dibujar estela espaciada de líneas verticales anteriores
+    step = max(1, n // 14)
+    indices = list(range(0, n - 1, step))
+    for k in indices:
+        (bx, by), (sx, sy) = aerial_trail_px[k]
+        p_ball = (int(round(bx)), int(round(by)))
+        p_shad = (int(round(sx)), int(round(sy)))
+        alpha = 0.25 + 0.55 * (k / max(1, n - 1))
+        col = (int(50 * alpha), int(235 * alpha), int(70 * alpha))
+        cv2.line(annotated, p_ball, p_shad, col, 1, cv2.LINE_AA)
+        cv2.circle(annotated, p_ball, 3, col, -1, cv2.LINE_AA)
+
+    # Línea vertical principal actual + aro en el balón + retícula de sombra en el césped
+    (bx, by), (sx, sy) = aerial_trail_px[-1]
+    p_ball = (int(round(bx)), int(round(by)))
+    p_shad = (int(round(sx)), int(round(sy)))
+    neon_green = (70, 255, 70)
+    cv2.line(annotated, p_ball, p_shad, neon_green, 2, cv2.LINE_AA)
+    cv2.circle(annotated, p_ball, 7, neon_green, 2, cv2.LINE_AA)
+    # Retícula táctica de sombra sobre el suelo (elipse en perspectiva + 4 marcas)
+    cv2.ellipse(annotated, p_shad, (14, 6), 0, 0, 360, neon_green, 2, cv2.LINE_AA)
+    cv2.line(annotated, (p_shad[0] - 18, p_shad[1]), (p_shad[0] - 10, p_shad[1]), neon_green, 2, cv2.LINE_AA)
+    cv2.line(annotated, (p_shad[0] + 10, p_shad[1]), (p_shad[0] + 18, p_shad[1]), neon_green, 2, cv2.LINE_AA)
+    cv2.line(annotated, (p_shad[0], p_shad[1] - 9), (p_shad[0], p_shad[1] - 4), neon_green, 2, cv2.LINE_AA)
+    cv2.line(annotated, (p_shad[0], p_shad[1] + 4), (p_shad[0], p_shad[1] + 9), neon_green, 2, cv2.LINE_AA)
 
 
 def _annotate_left_panel_sv(
@@ -437,6 +498,7 @@ def _annotate_left_panel_sv(
     wireframe_lines: list[np.ndarray],
     vid_w: int,
     vid_h: int,
+    aerial_trail_px: Optional[list[tuple[tuple[float, float], tuple[float, float]]]] = None,
 ) -> np.ndarray:
     """Anota el frame original usando supervision (BoxAnnotator + LabelAnnotator) + wireframe de cancha."""
     annotated = frame.copy()
@@ -487,6 +549,9 @@ def _annotate_left_panel_sv(
         )
         annotated = box_annotator.annotate(scene=annotated, detections=dets)
         annotated = label_annotator.annotate(scene=annotated, detections=dets, labels=labels)
+
+    if aerial_trail_px:
+        _draw_aerial_drop_lines(annotated, aerial_trail_px)
 
     resized = cv2.resize(annotated, (vid_w, vid_h), interpolation=cv2.INTER_AREA)
     cv2.rectangle(resized, (10, 10), (250, 40), (16, 20, 24), -1)
@@ -837,6 +902,8 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                     flush=True,
                 )
 
+    cam_pos_est_cm: Optional[np.ndarray] = None
+    approx_focal_px: float = float(fw) * 1.15
     if use_ptz and ptz_frames:
         print("[COMBINED][PTZ] Calibrando cámara fija y suavizando secuencia...", flush=True)
         ptz_res = solve_ptz_homography_sequence(
@@ -846,6 +913,10 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
             player_bboxes_by_frame=ptz_player_boxes,
             frame_size=(fw, fh),
         )
+        cam_pos_est_cm = ptz_res.cam_pos_cm
+        valid_focals = [p.focal_px for p in ptz_res.smooth_ptz_params if p is not None and p.valid]
+        if valid_focals:
+            approx_focal_px = float(np.median(valid_focals))
         n_valid_ptz = sum(1 for hm in ptz_res.h_matrices if hm is not None)
         print(
             f"[COMBINED][PTZ] Segmentos={len(ptz_res.segments)} | "
@@ -939,7 +1010,13 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
             f2p_by_frame[fr] = None
 
     eff_fps = float(max(1.0, (video_info.fps / stride) if video_info.fps else 30.0))
-    ball_2d_by_f, detected_arcs = _flatten_ball_for_2d(ball_by_f, f2p_by_frame, fps=eff_fps)
+    ball_2d_by_f, detected_arcs = _flatten_ball_for_2d(
+        ball_by_f,
+        f2p_by_frame,
+        fps=eff_fps,
+        cam_pos_cm=cam_pos_est_cm,
+        approx_focal_px=approx_focal_px,
+    )
     print(f"[COMBINED] Parábolas aéreas proyectadas al suelo 2D ({len(detected_arcs)}): {detected_arcs}", flush=True)
 
     print("[COMBINED] Clasificando equipos por color de camiseta (CIELAB + K-Means)...", flush=True)
@@ -989,6 +1066,8 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
 
             last_kpt_det: Optional[FrameKeypointDetections] = None
             last_kpt_frame: int = -999
+            active_arc_id: int = -1
+            aerial_trail_px: list[tuple[tuple[float, float], tuple[float, float]]] = []
             for frame_idx, frame in reader:
                 p_list = players_by_f.get(frame_idx, [])
                 b = ball_by_f.get(frame_idx)
@@ -1186,6 +1265,23 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                     cv2.LINE_AA,
                 )
 
+                # Actualizar estela de líneas verticales verdes sobre el video durante parábolas aéreas
+                cur_arc_id = int(b_2d.get("arc_id", -1)) if b_2d is not None else -1
+                if cur_arc_id >= 0 and h_p2f is not None and b_2d is not None and b_2d.get("pitch_m") is not None:
+                    if cur_arc_id != active_arc_id:
+                        active_arc_id = cur_arc_id
+                        aerial_trail_px.clear()
+                    # Proyectar sombra en el suelo 2D de vuelta al plano imagen del video
+                    sm = b_2d["pitch_m"]
+                    shad_xy, shad_ok = project_h(np.array([[sm[0] * 100.0, sm[1] * 100.0]], dtype=np.float64), h_p2f)
+                    if bool(shad_ok[0]):
+                        ball_px = (float(b["cx"]), float(b["cy"])) if b is not None else (float(b_2d["cx"]), float(b_2d["cy"]))
+                        aerial_trail_px.append((ball_px, (float(shad_xy[0, 0]), float(shad_xy[0, 1]))))
+                else:
+                    if active_arc_id != -1:
+                        active_arc_id = -1
+                        aerial_trail_px.clear()
+
                 left = _annotate_left_panel_sv(
                     frame=frame,
                     frame_idx=frame_idx,
@@ -1197,6 +1293,7 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                     wireframe_lines=wireframe_lines,
                     vid_w=vid_w,
                     vid_h=vid_h,
+                    aerial_trail_px=aerial_trail_px if aerial_trail_px else None,
                 )
                 sink.write_frame(np.hstack([left, panel]))
     finally:
