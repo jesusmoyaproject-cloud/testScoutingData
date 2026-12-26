@@ -246,3 +246,137 @@ def annotate_video_frame(
     cv2.rectangle(annotated, (x0 - 6, y0 - th - 6), (x0 + tw + 6, y0 + baseline + 4), (0, 0, 0), -1)
     cv2.putText(annotated, hud, (x0, y0), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2, cv2.LINE_AA)
     return annotated
+
+
+class ExpandedPerspectiveRenderer:
+    """
+    Renderiza el video dentro de la cancha completa en perspectiva 3D sobre fondo blanco:
+      - mode='stadium': cancha 105x68m completa fija en perspectiva gran angular desde
+        la posición 3D calibrada de la cámara (el video se proyecta moviéndose sobre ella).
+      - mode='centered': video centrado en lienzo blanco con las líneas de la cancha
+        continuando fuera de los bordes del encuadre.
+    """
+
+    def __init__(
+        self,
+        cam_pos_cm: Optional[np.ndarray] = None,
+        out_size: Tuple[int, int] = (1600, 760),
+        mode: str = "stadium",
+        pitch_cfg: SoccerPitchConfiguration = CONFIG,
+    ) -> None:
+        self.out_w, self.out_h = out_size
+        self.mode = mode if mode in ("stadium", "centered") else "stadium"
+        self.pitch_cfg = pitch_cfg
+        self.polylines = _FAST_POLYLINES
+        self.cam_pos_cm = (
+            np.asarray(cam_pos_cm, dtype=np.float64)
+            if cam_pos_cm is not None
+            else np.array([5250.0, 11300.0, 1800.0], dtype=np.float64)
+        )
+        self.h_wide = self._build_wide_stadium_homography()
+        self.base_canvas = np.full((self.out_h, self.out_w, 3), 255, dtype=np.uint8)
+        if self.mode == "stadium":
+            draw_projected_polylines(self.base_canvas, self.polylines, self.h_wide, (35, 35, 35), 2)
+            draw_projected_spots(self.base_canvas, self.h_wide, (35, 35, 35), 3)
+
+    def _build_wide_stadium_homography(self) -> np.ndarray:
+        """Calcula una homografía virtual gran angular fija donde cabe toda la cancha 105x68m."""
+        from homography.ptz_model import ptz_to_homography
+
+        # Apuntar al centro de la cancha desde la posición fija calibrada de cámara
+        dx = self.pitch_cfg.length / 2.0 - float(self.cam_pos_cm[0])
+        dy = self.pitch_cfg.width / 2.0 - float(self.cam_pos_cm[1])
+        dz = float(self.cam_pos_cm[2])
+        pan_deg = float(np.rad2deg(np.arctan2(dx, max(-dy, 100.0))))
+        tilt_deg = float(np.clip(np.rad2deg(np.arctan2(dz, max(float(np.hypot(dx, dy)), 100.0))), 8.0, 55.0))
+
+        corners = np.array(
+            [
+                [0.0, 0.0],
+                [float(self.pitch_cfg.length), 0.0],
+                [float(self.pitch_cfg.length), float(self.pitch_cfg.width)],
+                [0.0, float(self.pitch_cfg.width)],
+            ],
+            dtype=np.float64,
+        )
+        # Proyectar con focal unitaria y ajustar escala + centrado exacto para llenar ~90% del lienzo
+        h_unit = ptz_to_homography(self.cam_pos_cm, pan_deg, tilt_deg, focal_px=1000.0, fw=self.out_w, fh=self.out_h)
+        c_xy, ok = project_h(corners, h_unit)
+        if not np.all(ok):
+            return h_unit
+
+        min_x, min_y = float(c_xy[:, 0].min()), float(c_xy[:, 1].min())
+        max_x, max_y = float(c_xy[:, 0].max()), float(c_xy[:, 1].max())
+        span_x = max(max_x - min_x, 1.0)
+        span_y = max(max_y - min_y, 1.0)
+        pad_x = 0.05 * self.out_w
+        pad_y = 0.07 * self.out_h
+        scale = min((self.out_w - 2.0 * pad_x) / span_x, (self.out_h - 2.0 * pad_y) / span_y)
+        cx_src = 0.5 * (min_x + max_x)
+        cy_src = 0.5 * (min_y + max_y)
+        t_fit = np.array(
+            [
+                [scale, 0.0, 0.5 * self.out_w - scale * cx_src],
+                [0.0, scale, 0.5 * self.out_h - scale * cy_src],
+                [0.0, 0.0, 1.0],
+            ],
+            dtype=np.float64,
+        )
+        h_wide = t_fit @ h_unit
+        if abs(h_wide[2, 2]) > 1e-9:
+            h_wide /= h_wide[2, 2]
+        return h_wide
+
+    def render(
+        self,
+        frame_bgr: np.ndarray,
+        h_p2f: Optional[np.ndarray],
+        frame_idx: int = 0,
+    ) -> np.ndarray:
+        fh, fw = frame_bgr.shape[:2]
+        if self.mode == "centered":
+            canvas = np.full((self.out_h, self.out_w, 3), 255, dtype=np.uint8)
+            s = min(0.55 * self.out_w / float(fw), 0.62 * self.out_h / float(fh))
+            nw, nh = int(round(fw * s)), int(round(fh * s))
+            ox = (self.out_w - nw) // 2
+            oy = int(round(0.10 * self.out_h))
+            resized = cv2.resize(frame_bgr, (nw, nh), interpolation=cv2.INTER_AREA)
+            canvas[oy : oy + nh, ox : ox + nw] = resized
+            if h_p2f is not None and np.all(np.isfinite(h_p2f)):
+                t_can = np.array([[s, 0.0, float(ox)], [0.0, s, float(oy)], [0.0, 0.0, 1.0]], dtype=np.float64)
+                h_can = t_can @ h_p2f
+                draw_projected_polylines(canvas, self.polylines, h_can, (35, 35, 35), 2)
+            return canvas
+
+        # Mode 'stadium': cancha completa fija en perspectiva gran angular + video proyectado encima
+        canvas = self.base_canvas.copy()
+        if h_p2f is not None and np.all(np.isfinite(h_p2f)):
+            try:
+                h_f2p = np.linalg.inv(h_p2f)
+                m_vid_to_wide = self.h_wide @ h_f2p
+                warped = cv2.warpPerspective(
+                    frame_bgr,
+                    m_vid_to_wide,
+                    (self.out_w, self.out_h),
+                    flags=cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_CONSTANT,
+                    borderValue=(255, 255, 255),
+                )
+                src_mask = np.full((fh, fw), 255, dtype=np.uint8)
+                warped_mask = cv2.warpPerspective(
+                    src_mask,
+                    m_vid_to_wide,
+                    (self.out_w, self.out_h),
+                    flags=cv2.INTER_NEAREST,
+                    borderMode=cv2.BORDER_CONSTANT,
+                    borderValue=0,
+                )
+                cv2.copyTo(warped, warped_mask, canvas)
+                # Redibujar líneas nítidas encima para validar alineación exacta
+                draw_projected_polylines(canvas, self.polylines, self.h_wide, (35, 35, 35), 1)
+            except np.linalg.LinAlgError:
+                pass
+
+        hud = f"Frame: {frame_idx} | Estadio 3D ({'H: OK' if h_p2f is not None else 'H: N/A'})"
+        cv2.putText(canvas, hud, (18, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (45, 50, 55), 2, cv2.LINE_AA)
+        return canvas

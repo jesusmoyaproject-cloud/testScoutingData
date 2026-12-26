@@ -20,7 +20,7 @@ from homography.geometry import ViewTransformer, project_h, solve_homography_two
 from homography.pitch_config import CONFIG, KEYPOINT_DICT, MODEL_KEYPOINT_LABELS, MODEL_VERTICES
 from homography.ptz_pipeline import FrameKeypointDetections, solve_ptz_homography_sequence
 from homography.stabilizer import OpticalFlowEMAStabilizer
-from homography.visualizer import PitchPanelRenderer, annotate_video_frame
+from homography.visualizer import ExpandedPerspectiveRenderer, PitchPanelRenderer, annotate_video_frame
 
 SECONDARY_KPT_IDS: set[str] = set()
 
@@ -331,6 +331,27 @@ def _run_homography_ptz_offline(cfg: dict[str, Any], h_cfg: HomographyConfig) ->
         if h_cfg.write_video
         else None
     )
+    exp_mode = h_cfg.debug.expanded_view_mode
+    exp_video_path: Optional[Path] = (
+        videos_dir / f"expanded_{exp_mode}_{profile_name}.mp4"
+        if h_cfg.debug.export_expanded_video
+        else None
+    )
+    exp_renderer: Optional[ExpandedPerspectiveRenderer] = (
+        ExpandedPerspectiveRenderer(
+            cam_pos_cm=ptz_res.cam_pos_cm,
+            out_size=(1600, 760),
+            mode=exp_mode,
+            pitch_cfg=CONFIG,
+        )
+        if exp_video_path is not None
+        else None
+    )
+    exp_sink = (
+        ThreadedVideoWriter(str(exp_video_path), fps=float(video_info.fps or 30), size=(1600, 760))
+        if exp_video_path is not None
+        else None
+    )
 
     valid_homographies = 0
     all_dist_m: List[float] = []
@@ -431,9 +452,13 @@ def _run_homography_ptz_offline(cfg: dict[str, Any], h_cfg: HomographyConfig) ->
                     if out_h != fh:
                         right_panel = cv2.resize(right_panel, (out_rw, out_h), interpolation=cv2.INTER_LINEAR)
                     sink.write_frame(np.hstack([left_panel, right_panel]))
+                if exp_sink is not None and exp_renderer is not None:
+                    exp_sink.write_frame(exp_renderer.render(frame, h_mat, frame_idx=frame_idx))
     finally:
         if sink is not None:
             sink.close()
+        if exp_sink is not None:
+            exp_sink.close()
 
     elapsed = time.perf_counter() - start_time
     processed_frames = len(frames_bgr)
@@ -471,6 +496,7 @@ def _run_homography_ptz_offline(cfg: dict[str, Any], h_cfg: HomographyConfig) ->
         "csv_homography": str(csv_metrics_path),
         "csv_corrected": str(csv_corrected_path),
         "video_homography": str(video_output_path) if h_cfg.write_video else None,
+        "video_expanded_perspective": str(exp_video_path) if exp_video_path is not None else None,
     }
     return metrics
 

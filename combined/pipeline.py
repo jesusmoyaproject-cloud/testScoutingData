@@ -18,6 +18,7 @@ from typing import Any, Optional
 
 import cv2
 import numpy as np
+from scipy.signal import medfilt, savgol_filter
 import supervision as sv
 from ultralytics import YOLO
 
@@ -47,6 +48,7 @@ from homography.pitch_config import (
 )
 from homography.ptz_pipeline import FrameKeypointDetections, solve_ptz_homography_sequence
 from homography.stabilizer import OpticalFlowEMAStabilizer
+from homography.visualizer import ExpandedPerspectiveRenderer
 from player.postprocess import run_player_postprocess
 from player.team_classifier import TeamColorClassifier, fit_team_classifier_from_video
 
@@ -391,6 +393,67 @@ def _project_px_to_m(vt_f2p: Optional[ViewTransformer], x_px: float, y_px: float
     if not np.all(np.isfinite(pt_cm)):
         return None
     return (pt_cm / 100.0).astype(np.float32)
+
+
+def _smooth_player_2d_tracks(
+    players_by_f: dict[int, list[dict[str, Any]]],
+    f2p_by_frame: dict[int, Optional[ViewTransformer]],
+    fps: float = 30.0,
+    min_track_frames: int = 12,
+) -> dict[tuple[int, int], tuple[float, float]]:
+    """
+    Pre-proyecta a todos los jugadores al plano 2D (metros) y aplica suavizado bidireccional
+    (mediana 5 + Savitzky-Golay) por `track_id` para eliminar el parpadeo y vibración de pies.
+    Retorna un mapa `(frame_idx, track_id) -> (xm_smooth, ym_smooth)`.
+    """
+    raw_tracks: dict[int, list[tuple[int, float, float]]] = {}
+    for fr, p_list in players_by_f.items():
+        vt = f2p_by_frame.get(fr)
+        if vt is None or not p_list:
+            continue
+        feet_px = np.array([[p["cx"], p["foot_y"]] for p in p_list], dtype=np.float32)
+        pts_m = vt.transform_points(feet_px) / 100.0
+        for p, (xm, ym) in zip(p_list, pts_m):
+            tid = int(p["track_id"])
+            if tid >= 0 and np.isfinite(xm) and np.isfinite(ym):
+                raw_tracks.setdefault(tid, []).append((fr, float(xm), float(ym)))
+
+    eff_fps = max(float(fps), 15.0)
+    sg_win = max(11, int(round(0.32 * eff_fps)) | 1)
+    max_gap = max(8, int(round(0.30 * eff_fps)))
+    smoothed: dict[tuple[int, int], tuple[float, float]] = {}
+
+    for tid, pts in raw_tracks.items():
+        if len(pts) < min_track_frames:
+            continue
+        pts.sort(key=lambda item: item[0])
+        # Dividir en sub-tramos continuos si hay hueco temporal > max_gap
+        runs: list[list[tuple[int, float, float]]] = [[pts[0]]]
+        for item in pts[1:]:
+            if item[0] - runs[-1][-1][0] > max_gap:
+                runs.append([item])
+            else:
+                runs[-1].append(item)
+
+        for run in runs:
+            n = len(run)
+            frs = [r[0] for r in run]
+            xs = np.array([r[1] for r in run], dtype=np.float64)
+            ys = np.array([r[2] for r in run], dtype=np.float64)
+
+            if n >= 5:
+                xs = medfilt(xs, kernel_size=5)
+                ys = medfilt(ys, kernel_size=5)
+
+            win = min(sg_win, n if n % 2 == 1 else n - 1)
+            if win >= 5:
+                xs = savgol_filter(xs, window_length=win, polyorder=2, mode="interp")
+                ys = savgol_filter(ys, window_length=win, polyorder=2, mode="interp")
+
+            for fr, xm_s, ym_s in zip(frs, xs, ys):
+                smoothed[(fr, tid)] = (float(xm_s), float(ym_s))
+
+    return smoothed
 
 
 def _flatten_ball_for_2d(
@@ -1019,6 +1082,9 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
     )
     print(f"[COMBINED] Parábolas aéreas proyectadas al suelo 2D ({len(detected_arcs)}): {detected_arcs}", flush=True)
 
+    print("[COMBINED] Suavizando trayectorias 2D de jugadores (Savitzky-Golay)...", flush=True)
+    smooth_players_2d = _smooth_player_2d_tracks(players_by_f, f2p_by_frame, fps=eff_fps, min_track_frames=12)
+
     print("[COMBINED] Clasificando equipos por color de camiseta (CIELAB + K-Means)...", flush=True)
     team_clf = fit_team_classifier_from_video(video_path, players_by_f, max_sample_frames=80)
     team_a_bgr, team_b_bgr = team_clf.get_team_colors()
@@ -1043,6 +1109,23 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
     video_output = videos_dir / f"combined_2d_{profile_name}.mp4"
     out_fps = float(max(1, round(video_info.fps / stride)) if video_info.fps else 30)
 
+    exp_mode = h_cfg.debug.expanded_view_mode
+    exp_video_output: Optional[Path] = (
+        videos_dir / f"expanded_{exp_mode}_{profile_name}.mp4"
+        if h_cfg.debug.export_expanded_video
+        else None
+    )
+    exp_renderer: Optional[ExpandedPerspectiveRenderer] = (
+        ExpandedPerspectiveRenderer(
+            cam_pos_cm=cam_pos_est_cm if cam_pos_est_cm is not None else np.array(h_cfg.ptz.default_cam_pos_cm),
+            out_size=(1600, 760),
+            mode=exp_mode,
+            pitch_cfg=CONFIG,
+        )
+        if exp_video_output is not None
+        else None
+    )
+
     box_annotator = sv.BoxAnnotator(thickness=2)
     label_annotator = sv.LabelAnnotator(text_scale=0.45, text_thickness=1, text_padding=3)
     ball_trail: deque[tuple[int, int]] = deque(maxlen=15)
@@ -1053,6 +1136,11 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
 
     print(f"[COMBINED] Proyectando en plano 2D y renderizando en {video_output}...", flush=True)
     sink = ThreadedVideoWriter(str(video_output), fps=out_fps, size=(vid_w + canvas_w, canvas_h))
+    exp_sink = (
+        ThreadedVideoWriter(str(exp_video_output), fps=out_fps, size=(1600, 760))
+        if exp_video_output is not None
+        else None
+    )
     try:
         with (
             ThreadedOpenCVReader(video_path, max_frames=max_frames, stride=stride) as reader,
@@ -1140,11 +1228,20 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                                 cv2.LINE_AA,
                             )
 
-                # Proyectar jugadores (pies: cx, y2) al plano 2D con color real de camiseta por equipo
+                # Proyectar jugadores (pies: cx, y2) al plano 2D usando trayectorias suavizadas por track_id
                 if vt_f2p is not None and p_list:
                     feet_px = np.array([[p["cx"], p["foot_y"]] for p in p_list], dtype=np.float32)
                     pts_m = vt_f2p.transform_points(feet_px) / 100.0
-                    for p, (xm, ym) in zip(p_list, pts_m):
+                    for p, (xm_raw, ym_raw) in zip(p_list, pts_m):
+                        tid = int(p["track_id"])
+                        if tid >= 0:
+                            sm_pt = smooth_players_2d.get((frame_idx, tid))
+                            if sm_pt is None:
+                                # Track fantasma demasiado corto (< min_track_frames): omitir del plano 2D
+                                continue
+                            xm, ym = sm_pt
+                        else:
+                            xm, ym = float(xm_raw), float(ym_raw)
                         if not (np.isfinite(xm) and np.isfinite(ym)):
                             continue
                         projected_players += 1
@@ -1296,12 +1393,17 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
                     aerial_trail_px=aerial_trail_px if aerial_trail_px else None,
                 )
                 sink.write_frame(np.hstack([left, panel]))
+                if exp_sink is not None and exp_renderer is not None:
+                    exp_sink.write_frame(exp_renderer.render(frame, h_p2f, frame_idx=frame_idx))
     finally:
         sink.close()
+        if exp_sink is not None:
+            exp_sink.close()
 
     elapsed_total = time.perf_counter() - start_t
     return {
         "video_2d_combined": str(video_output),
+        "video_expanded_perspective": str(exp_video_output) if exp_video_output is not None else None,
         "csv_projections_2d": str(proj_csv),
         "csv_ball_raw": str(ball_raw_csv),
         "csv_ball_clean": ball_pp_metrics.get("csv_clean"),

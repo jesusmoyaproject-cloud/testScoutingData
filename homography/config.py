@@ -101,6 +101,8 @@ class DebugConfig:
     compare_with_legacy: bool = False
     export_diagnostic_video: bool = False
     export_comparison_video: bool = False
+    export_expanded_video: bool = True
+    expanded_view_mode: Literal["stadium", "centered"] = "stadium"
 
 
 @dataclass(frozen=True)
@@ -220,6 +222,8 @@ class HomographyConfig:
             compare_with_legacy=bool(dbg_raw.get("compare_with_legacy", False)),
             export_diagnostic_video=bool(dbg_raw.get("export_diagnostic_video", False)),
             export_comparison_video=bool(dbg_raw.get("export_comparison_video", False)),
+            export_expanded_video=bool(dbg_raw.get("export_expanded_video", True)),
+            expanded_view_mode=str(dbg_raw.get("expanded_view_mode", "stadium")),  # type: ignore[arg-type]
         )
 
         method = str(raw.get("method", "ptz")).lower()
