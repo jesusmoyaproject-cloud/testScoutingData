@@ -1,7 +1,7 @@
-"""Módulo de clasificación de equipos por color dominante de camiseta (CIELAB + K-Means)."""
+"""Módulo de clasificación de equipos por color dominante de camiseta (CIELAB + resta local de césped + K-Means)."""
 
 from dataclasses import dataclass
-from typing import Any, Optional, Sequence
+from typing import Any, Optional
 import cv2
 import numpy as np
 
@@ -15,18 +15,44 @@ class TeamAssignment:
     color_bgr: tuple[int, int, int]
 
 
+def _sample_local_grass_lab(
+    frame_bgr: np.ndarray,
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    ty1: int,
+    ty2: int,
+) -> Optional[np.ndarray]:
+    """Estima el color CIELAB del césped local a izquierda y derecha del torso del jugador."""
+    fh, fw = frame_bgr.shape[:2]
+    patches: list[np.ndarray] = []
+    gx1, gx2 = max(0, int(round(x1)) - 7), max(0, int(round(x1)) - 2)
+    gx3, gx4 = min(fw, int(round(x2)) + 2), min(fw, int(round(x2)) + 7)
+    if gx2 > gx1 and ty2 > ty1:
+        patches.append(frame_bgr[ty1:ty2, gx1:gx2])
+    if gx4 > gx3 and ty2 > ty1:
+        patches.append(frame_bgr[ty1:ty2, gx3:gx4])
+    if not patches:
+        return None
+    lab_all = np.vstack(
+        [cv2.cvtColor(p, cv2.COLOR_BGR2LAB).reshape(-1, 3).astype(np.float32) for p in patches if p.size > 0]
+    )
+    if len(lab_all) < 4:
+        return None
+    return np.median(lab_all, axis=0).astype(np.float32)
+
+
 def extract_jersey_lab(
     frame_bgr: np.ndarray,
     x1: float,
     y1: float,
     x2: float,
     y2: float,
-    hsv_green_low: tuple[int, int, int] = (30, 40, 35),
-    hsv_green_high: tuple[int, int, int] = (92, 255, 255),
 ) -> Optional[np.ndarray]:
     """
-    Extrae el vector CIELAB mediano del torso del jugador excluyendo píxeles de césped.
-    Retorna un array float32 de forma (3,) = [L, a, b], o None si el recorte es inválido.
+    Extrae el vector CIELAB dominante de la camiseta del jugador usando resta adaptativa
+    del césped local (funciona incluso cuando un equipo viste verde o hay sombras fuertes).
     """
     fh, fw = frame_bgr.shape[:2]
     bw = x2 - x1
@@ -34,67 +60,106 @@ def extract_jersey_lab(
     if bw < 6.0 or bh < 12.0:
         return None
 
-    # ROI del torso (evita cabeza, pantalón/piernas y bordes laterales con césped)
-    tx1 = max(0, int(round(x1 + 0.24 * bw)))
-    tx2 = min(fw, int(round(x2 - 0.24 * bw)))
-    ty1 = max(0, int(round(y1 + 0.16 * bh)))
-    ty2 = min(fh, int(round(y1 + 0.54 * bh)))
+    # ROI estrecho del torso superior (evita cabeza, pantalón, medias y bordes con césped)
+    tx1 = max(0, int(round(x1 + 0.25 * bw)))
+    tx2 = min(fw, int(round(x2 - 0.25 * bw)))
+    ty1 = max(0, int(round(y1 + 0.15 * bh)))
+    ty2 = min(fh, int(round(y1 + 0.48 * bh)))
     if tx2 - tx1 < 3 or ty2 - ty1 < 3:
         return None
 
     crop = frame_bgr[ty1:ty2, tx1:tx2]
-    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-    grass_mask = cv2.inRange(
-        hsv,
-        np.array(hsv_green_low, dtype=np.uint8),
-        np.array(hsv_green_high, dtype=np.uint8),
-    )
-    keep = grass_mask == 0
-    if int(np.count_nonzero(keep)) < 6:
-        # Si la camiseta misma es verde (ej. equipo verde), usar el centro estricto del torso
-        ch, cw = crop.shape[:2]
-        inner = crop[ch // 4 : max(ch // 4 + 1, 3 * ch // 4), cw // 4 : max(cw // 4 + 1, 3 * cw // 4)]
-        lab_inner = cv2.cvtColor(inner, cv2.COLOR_BGR2LAB).reshape(-1, 3).astype(np.float32)
-        return np.median(lab_inner, axis=0).astype(np.float32)
+    lab_crop = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB).reshape(-1, 3).astype(np.float32)
+    if len(lab_crop) < 4:
+        return None
 
-    lab = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB)
-    pixels = lab[keep].astype(np.float32)
-    return np.median(pixels, axis=0).astype(np.float32)
+    grass_lab = _sample_local_grass_lab(frame_bgr, x1, y1, x2, y2, ty1, ty2)
+    if grass_lab is not None:
+        # Conservar el 45% de píxeles más alejados del césped local (núcleo más puro de camiseta)
+        d_grass = np.linalg.norm(lab_crop - grass_lab[None, :], axis=1)
+        order = np.argsort(d_grass)[::-1]
+        k_keep = max(4, int(round(0.45 * len(order))))
+        core = lab_crop[order[:k_keep]]
+        return np.median(core, axis=0).astype(np.float32)
+
+    return np.median(lab_crop, axis=0).astype(np.float32)
 
 
 def _lab_to_display_bgr(lab_vec: np.ndarray) -> tuple[int, int, int]:
-    """Convierte un centroide CIELAB a BGR nítido para renderizado en cancha 2D blanca."""
+    """Convierte un centroide CIELAB a un color BGR nítido y legible sobre cancha 2D blanca."""
     lab_u8 = np.clip(np.round(lab_vec), 0, 255).astype(np.uint8).reshape(1, 1, 3)
     bgr = cv2.cvtColor(lab_u8, cv2.COLOR_LAB2BGR)[0, 0]
-    # Si es un color muy pálido/blanco, dejarlo blanco limpio para contraste con borde oscuro
     hsv = cv2.cvtColor(bgr.reshape(1, 1, 3), cv2.COLOR_BGR2HSV)[0, 0]
-    if hsv[1] < 38 and hsv[2] > 165:
+    # Camiseta blanca/muy clara -> blanco limpio (destaca con borde oscuro sobre cancha blanca)
+    if hsv[1] < 36 and hsv[2] > 160:
         return (248, 248, 248)
-    # Realzar ligeramente saturación para distinguir claramente los equipos en 2D
-    if hsv[1] >= 38:
-        hsv_boost = np.array([[[hsv[0], min(255, int(hsv[1] * 1.25)), min(245, max(70, int(hsv[2] * 1.05)))]]], dtype=np.uint8)
-        bgr = cv2.cvtColor(hsv_boost, cv2.COLOR_HSV2BGR)[0, 0]
-    return (int(bgr[0]), int(bgr[1]), int(bgr[2]))
+    # Camiseta negra/muy oscura
+    if hsv[2] < 55:
+        return (35, 35, 35)
+    # Realzar saturación para que el tono real de la camiseta sea inconfundible en 2D
+    sat = min(255, max(135, int(hsv[1] * 1.6)))
+    val = min(235, max(95, int(hsv[2] * 1.05)))
+    hsv_boost = np.array([[[int(hsv[0]), sat, val]]], dtype=np.uint8)
+    bgr_out = cv2.cvtColor(hsv_boost, cv2.COLOR_HSV2BGR)[0, 0]
+    return (int(bgr_out[0]), int(bgr_out[1]), int(bgr_out[2]))
+
+
+def _ensure_distinct_display_colors(
+    c0_lab: np.ndarray,
+    c1_lab: np.ndarray,
+) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    """Convierte los dos centroides a BGR y garantiza contraste visual claro entre Equipo A y Equipo B."""
+    bgr0 = _lab_to_display_bgr(c0_lab)
+    bgr1 = _lab_to_display_bgr(c1_lab)
+
+    l0 = cv2.cvtColor(np.array([[bgr0]], dtype=np.uint8), cv2.COLOR_BGR2LAB)[0, 0].astype(np.float32)
+    l1 = cv2.cvtColor(np.array([[bgr1]], dtype=np.uint8), cv2.COLOR_BGR2LAB)[0, 0].astype(np.float32)
+    if float(np.linalg.norm(l0 - l1)) >= 40.0:
+        return bgr0, bgr1
+
+    # Si tras compresión de video ambos quedaron demasiado parecidos, separar preservando el más cromático
+    # y llevando el otro hacia su contraste real (ej. blanco/claro o tono complementario)
+    chroma0 = float(np.hypot(c0_lab[1] - 128.0, c0_lab[2] - 128.0))
+    chroma1 = float(np.hypot(c1_lab[1] - 128.0, c1_lab[2] - 128.0))
+    if abs(float(c0_lab[0]) - float(c1_lab[0])) >= 18.0:
+        if float(c0_lab[0]) < float(c1_lab[0]):
+            return bgr0, (248, 248, 248)
+        return (248, 248, 248), bgr1
+    # Si uno tiene más componente roja (a > 128) y el otro más verde/azul (a <= 128)
+    if float(c0_lab[1]) > float(c1_lab[1]) + 4.0:
+        return (40, 35, 215), (65, 165, 65)
+    if float(c1_lab[1]) > float(c0_lab[1]) + 4.0:
+        return (65, 165, 65), (40, 35, 215)
+    return ((40, 35, 215), (248, 248, 248)) if chroma0 >= chroma1 else ((248, 248, 248), (40, 35, 215))
 
 
 class TeamColorClassifier:
     """Agrupa jugadores de campo en 2 equipos por color de camiseta y asigna color estable por track_id."""
 
-    def __init__(self, max_samples_per_track: int = 25) -> None:
+    def __init__(self, max_samples_per_track: int = 30) -> None:
         self.max_samples_per_track = max_samples_per_track
         self._track_samples: dict[int, list[np.ndarray]] = {}
         self._track_class: dict[int, int] = {}
-        self._centroids_feat: Optional[np.ndarray] = None  # (2, 3) en espacio ponderado
+        self._use_chroma_mode: bool = True
+        self._centroids_feat: Optional[np.ndarray] = None  # (2, 3)
         self._team_colors_bgr: dict[int, tuple[int, int, int]] = {
-            0: (60, 40, 200),    # Fallback Equipo A
-            1: (248, 248, 248),  # Fallback Equipo B
+            0: (40, 35, 215),    # Fallback Equipo A (rojo)
+            1: (248, 248, 248),  # Fallback Equipo B (blanco)
         }
         self._assignments: dict[int, TeamAssignment] = {}
 
-    @staticmethod
-    def _to_feature(lab_vec: np.ndarray) -> np.ndarray:
-        # Ponderar más croma (a, b) y ligeramente menos luminancia (L) para robustez ante sombras
-        return np.array([0.65 * lab_vec[0], lab_vec[1], lab_vec[2]], dtype=np.float32)
+    def _to_feature(self, lab_vec: np.ndarray) -> np.ndarray:
+        if self._use_chroma_mode:
+            # Priorizar croma (a, b) sobre luminancia (L) para ser inmune a sombras del estadio
+            return np.array(
+                [0.20 * lab_vec[0], 1.8 * (lab_vec[1] - 128.0), 1.8 * (lab_vec[2] - 128.0)],
+                dtype=np.float32,
+            )
+        # Modo acromático (ej. blanco vs negro/gris)
+        return np.array(
+            [1.5 * lab_vec[0], 0.8 * (lab_vec[1] - 128.0), 0.8 * (lab_vec[2] - 128.0)],
+            dtype=np.float32,
+        )
 
     def add_observation(
         self,
@@ -122,7 +187,6 @@ class TeamColorClassifier:
         """Ajusta K-Means (K=2) sobre los colores medianos por track y fija las asignaciones."""
         track_ids: list[int] = []
         med_labs: list[np.ndarray] = []
-        feats: list[np.ndarray] = []
 
         for tid, samples in self._track_samples.items():
             if not samples:
@@ -130,25 +194,34 @@ class TeamColorClassifier:
             med = np.median(np.stack(samples, axis=0), axis=0).astype(np.float32)
             track_ids.append(tid)
             med_labs.append(med)
-            feats.append(self._to_feature(med))
 
-        if len(feats) >= 2:
-            data = np.stack(feats, axis=0).astype(np.float32)
-            criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.5)
-            _, labels, centers = cv2.kmeans(data, 2, None, criteria, 10, cv2.KMEANS_PP_CENTERS)
+        if len(med_labs) >= 2:
+            lab_arr = np.stack(med_labs, axis=0)
+            chroma_spread = float(np.std(lab_arr[:, 1]) + np.std(lab_arr[:, 2]))
+            self._use_chroma_mode = chroma_spread >= 5.5
+
+            feats = np.stack([self._to_feature(m) for m in med_labs], axis=0).astype(np.float32)
+            criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 40, 0.25)
+            _, labels, centers = cv2.kmeans(feats, 2, None, criteria, 15, cv2.KMEANS_PP_CENTERS)
             labels_flat = labels.ravel()
 
-            # Orden estable: equipo 0 = centroide más oscuro/saturado, equipo 1 = más claro
-            c0_lab = np.median(np.stack([med_labs[i] for i in range(len(med_labs)) if labels_flat[i] == 0], axis=0), axis=0)
-            c1_lab = np.median(np.stack([med_labs[i] for i in range(len(med_labs)) if labels_flat[i] == 1], axis=0), axis=0)
-            if float(c0_lab[0]) > float(c1_lab[0]):
+            idx0 = [i for i in range(len(med_labs)) if labels_flat[i] == 0]
+            idx1 = [i for i in range(len(med_labs)) if labels_flat[i] == 1]
+            c0_lab = np.median(lab_arr[idx0], axis=0) if idx0 else lab_arr[0]
+            c1_lab = np.median(lab_arr[idx1], axis=0) if idx1 else lab_arr[-1]
+
+            # Orden determinista: Equipo 0 = mayor componente 'a' (o más oscuro si acromático)
+            if (self._use_chroma_mode and float(c0_lab[1]) < float(c1_lab[1])) or (
+                not self._use_chroma_mode and float(c0_lab[0]) > float(c1_lab[0])
+            ):
                 labels_flat = 1 - labels_flat
                 centers = centers[[1, 0]]
                 c0_lab, c1_lab = c1_lab, c0_lab
 
             self._centroids_feat = centers.astype(np.float32)
-            self._team_colors_bgr[0] = _lab_to_display_bgr(c0_lab)
-            self._team_colors_bgr[1] = _lab_to_display_bgr(c1_lab)
+            bgr0, bgr1 = _ensure_distinct_display_colors(c0_lab, c1_lab)
+            self._team_colors_bgr[0] = bgr0
+            self._team_colors_bgr[1] = bgr1
 
             for tid, lbl in zip(track_ids, labels_flat):
                 t_id = int(lbl)
@@ -158,12 +231,12 @@ class TeamColorClassifier:
                     color_bgr=self._team_colors_bgr[t_id],
                 )
 
-        # Porteros y árbitros mantienen rol/color propio
+        # Porteros (celeste) y árbitros (negro) mantienen su color de rol
         for tid, cls_id in self._track_class.items():
             if cls_id == 1:
                 self._assignments[tid] = TeamAssignment(team_id=2, team_label="GK", color_bgr=(215, 165, 0))
             elif cls_id == 3:
-                self._assignments[tid] = TeamAssignment(team_id=3, team_label="REF", color_bgr=(45, 45, 45))
+                self._assignments[tid] = TeamAssignment(team_id=3, team_label="REF", color_bgr=(35, 35, 35))
 
         return dict(self._assignments)
 
@@ -184,7 +257,7 @@ class TeamColorClassifier:
         if class_id == 1:
             return TeamAssignment(team_id=2, team_label="GK", color_bgr=(215, 165, 0))
         if class_id == 3:
-            return TeamAssignment(team_id=3, team_label="REF", color_bgr=(45, 45, 45))
+            return TeamAssignment(team_id=3, team_label="REF", color_bgr=(35, 35, 35))
         if track_id in self._assignments:
             return self._assignments[track_id]
 
@@ -208,7 +281,7 @@ class TeamColorClassifier:
 def fit_team_classifier_from_video(
     video_path: str,
     players_by_f: dict[int, list[dict[str, Any]]],
-    max_sample_frames: int = 80,
+    max_sample_frames: int = 100,
 ) -> TeamColorClassifier:
     """Muestrea frames espaciados del video para entrenar el clasificador de camisetas en <1s."""
     clf = TeamColorClassifier()
