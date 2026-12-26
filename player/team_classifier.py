@@ -357,37 +357,45 @@ def fit_team_classifier_from_video(
     players_by_f: dict[int, list[dict[str, Any]]],
     max_sample_frames: int = 100,
 ) -> TeamColorClassifier:
-    """Muestrea frames espaciados del video para entrenar el clasificador de camisetas en <1s."""
+    """
+    Muestrea frames espaciados de forma SECUENCIAL (`cap.grab()` + `cap.retrieve()`)
+    para evitar el desfase de búsqueda H.264 (`CAP_PROP_POS_FRAMES`) que hacía muestrear césped vacío.
+    """
     clf = TeamColorClassifier()
     if not players_by_f:
         return clf
 
     all_frames = sorted(players_by_f.keys())
     step = max(1, len(all_frames) // max(1, max_sample_frames))
-    sample_frames = all_frames[::step]
+    sample_set = set(all_frames[::step])
+    max_target_frame = max(sample_set)
 
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         return clf
     try:
-        for fr in sample_frames:
-            p_list = players_by_f.get(fr)
-            if not p_list:
-                continue
-            cap.set(cv2.CAP_PROP_POS_FRAMES, fr)
-            ok, frame = cap.read()
-            if not ok or frame is None:
-                continue
-            for p in p_list:
-                clf.add_observation(
-                    track_id=int(p["track_id"]),
-                    class_id=int(p["class_id"]),
-                    frame_bgr=frame,
-                    x1=float(p["x1"]),
-                    y1=float(p["y1"]),
-                    x2=float(p["x2"]),
-                    y2=float(p["y2"]),
-                )
+        cur_frame = 0
+        while cur_frame <= max_target_frame:
+            if cur_frame in sample_set:
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    break
+                p_list = players_by_f.get(cur_frame)
+                if p_list:
+                    for p in p_list:
+                        clf.add_observation(
+                            track_id=int(p["track_id"]),
+                            class_id=int(p["class_id"]),
+                            frame_bgr=frame,
+                            x1=float(p["x1"]),
+                            y1=float(p["y1"]),
+                            x2=float(p["x2"]),
+                            y2=float(p["y2"]),
+                        )
+            else:
+                if not cap.grab():
+                    break
+            cur_frame += 1
     finally:
         cap.release()
 

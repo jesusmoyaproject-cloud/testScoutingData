@@ -1418,6 +1418,22 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
         "csv_player_raw": str(player_raw_csv),
         "csv_player_clean": player_pp_metrics.get("csv_clean"),
         "team_colors_log": str(team_colors_log_path),
+        "team_colors": {
+            "clustering_mode": team_log.get("clustering_mode"),
+            "chroma_spread": team_log.get("chroma_spread"),
+            "TEAM_A": {
+                "display_hex": team_log["teams"]["TEAM_A"]["display_hex"],
+                "display_bgr": team_log["teams"]["TEAM_A"]["display_bgr"],
+                "raw_hex": team_log["teams"]["TEAM_A"]["raw_hex"],
+                "track_count": team_log["teams"]["TEAM_A"]["track_count"],
+            },
+            "TEAM_B": {
+                "display_hex": team_log["teams"]["TEAM_B"]["display_hex"],
+                "display_bgr": team_log["teams"]["TEAM_B"]["display_bgr"],
+                "raw_hex": team_log["teams"]["TEAM_B"]["raw_hex"],
+                "track_count": team_log["teams"]["TEAM_B"]["track_count"],
+            },
+        },
         "csv_homography_metrics": str(homo_metrics_csv),
         "csv_homography_corrected": str(homo_corr_csv),
         "processed_frames": processed_frames,
