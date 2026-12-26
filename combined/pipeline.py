@@ -1086,9 +1086,17 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
     smooth_players_2d = _smooth_player_2d_tracks(players_by_f, f2p_by_frame, fps=eff_fps, min_track_frames=12)
 
     print("[COMBINED] Clasificando equipos por color de camiseta (CIELAB + K-Means)...", flush=True)
-    team_clf = fit_team_classifier_from_video(video_path, players_by_f, max_sample_frames=80)
+    team_clf = fit_team_classifier_from_video(video_path, players_by_f, max_sample_frames=100)
     team_a_bgr, team_b_bgr = team_clf.get_team_colors()
-    print(f"[COMBINED] Colores de equipo detectados (BGR): Equipo A={team_a_bgr} | Equipo B={team_b_bgr}", flush=True)
+    team_colors_log_path = player_dir / "team_colors_log.json"
+    team_log = team_clf.export_color_log(team_colors_log_path)
+    print(
+        f"[COMBINED] Colores detectados (modo={team_log['clustering_mode']}, chroma_spread={team_log['chroma_spread']}): "
+        f"Equipo A={team_a_bgr} ({team_log['teams']['TEAM_A']['display_hex']}, n={team_log['teams']['TEAM_A']['track_count']}) | "
+        f"Equipo B={team_b_bgr} ({team_log['teams']['TEAM_B']['display_hex']}, n={team_log['teams']['TEAM_B']['track_count']}) | "
+        f"Log={team_colors_log_path}",
+        flush=True,
+    )
 
     # =========================================================================
     # PROYECCIÓN 2D + RENDER FINAL (ThreadedOpenCVReader + ThreadedVideoWriter)
@@ -1409,6 +1417,7 @@ def run_combined_2d_pipeline(cfg: dict[str, Any]) -> dict[str, Any]:
         "csv_ball_clean": ball_pp_metrics.get("csv_clean"),
         "csv_player_raw": str(player_raw_csv),
         "csv_player_clean": player_pp_metrics.get("csv_clean"),
+        "team_colors_log": str(team_colors_log_path),
         "csv_homography_metrics": str(homo_metrics_csv),
         "csv_homography_corrected": str(homo_corr_csv),
         "processed_frames": processed_frames,

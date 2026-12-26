@@ -1,6 +1,8 @@
 """Módulo de clasificación de equipos por color dominante de camiseta (CIELAB + resta local de césped + K-Means)."""
 
 from dataclasses import dataclass
+import json
+from pathlib import Path
 from typing import Any, Optional
 import cv2
 import numpy as np
@@ -140,7 +142,10 @@ class TeamColorClassifier:
         self.max_samples_per_track = max_samples_per_track
         self._track_samples: dict[int, list[np.ndarray]] = {}
         self._track_class: dict[int, int] = {}
+        self._track_median_lab: dict[int, np.ndarray] = {}
         self._use_chroma_mode: bool = True
+        self._chroma_spread: float = 0.0
+        self._centroids_lab: dict[int, np.ndarray] = {}
         self._centroids_feat: Optional[np.ndarray] = None  # (2, 3)
         self._team_colors_bgr: dict[int, tuple[int, int, int]] = {
             0: (40, 35, 215),    # Fallback Equipo A (rojo)
@@ -192,12 +197,14 @@ class TeamColorClassifier:
             if not samples:
                 continue
             med = np.median(np.stack(samples, axis=0), axis=0).astype(np.float32)
+            self._track_median_lab[tid] = med
             track_ids.append(tid)
             med_labs.append(med)
 
         if len(med_labs) >= 2:
             lab_arr = np.stack(med_labs, axis=0)
             chroma_spread = float(np.std(lab_arr[:, 1]) + np.std(lab_arr[:, 2]))
+            self._chroma_spread = chroma_spread
             self._use_chroma_mode = chroma_spread >= 5.5
 
             feats = np.stack([self._to_feature(m) for m in med_labs], axis=0).astype(np.float32)
@@ -219,6 +226,7 @@ class TeamColorClassifier:
                 c0_lab, c1_lab = c1_lab, c0_lab
 
             self._centroids_feat = centers.astype(np.float32)
+            self._centroids_lab = {0: c0_lab.astype(np.float32), 1: c1_lab.astype(np.float32)}
             bgr0, bgr1 = _ensure_distinct_display_colors(c0_lab, c1_lab)
             self._team_colors_bgr[0] = bgr0
             self._team_colors_bgr[1] = bgr1
@@ -242,6 +250,72 @@ class TeamColorClassifier:
 
     def get_team_colors(self) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
         return self._team_colors_bgr[0], self._team_colors_bgr[1]
+
+    @staticmethod
+    def _bgr_to_hex(bgr: tuple[int, int, int]) -> str:
+        return f"#{int(bgr[2]):02X}{int(bgr[1]):02X}{int(bgr[0]):02X}"
+
+    def export_color_log(self, output_path: Path) -> dict[str, Any]:
+        """Exporta un log JSON detallado con los colores Lab/BGR/HEX detectados por equipo y por track_id."""
+        teams_summary: dict[str, Any] = {}
+        for t_id, t_name in ((0, "TEAM_A"), (1, "TEAM_B")):
+            t_tracks = sorted(tid for tid, a in self._assignments.items() if a.team_id == t_id)
+            c_lab = self._centroids_lab.get(t_id)
+            raw_bgr = None
+            if c_lab is not None:
+                bgr_arr = cv2.cvtColor(np.clip(np.round(c_lab), 0, 255).astype(np.uint8).reshape(1, 1, 3), cv2.COLOR_LAB2BGR)[0, 0]
+                raw_bgr = [int(bgr_arr[0]), int(bgr_arr[1]), int(bgr_arr[2])]
+            disp_bgr = self._team_colors_bgr[t_id]
+            teams_summary[t_name] = {
+                "team_id": t_id,
+                "track_count": len(t_tracks),
+                "track_ids": t_tracks,
+                "centroid_lab": [round(float(v), 2) for v in c_lab] if c_lab is not None else None,
+                "raw_bgr": raw_bgr,
+                "raw_hex": self._bgr_to_hex(tuple(raw_bgr)) if raw_bgr is not None else None,  # type: ignore[arg-type]
+                "display_bgr": list(disp_bgr),
+                "display_hex": self._bgr_to_hex(disp_bgr),
+            }
+
+        per_track: list[dict[str, Any]] = []
+        for tid in sorted(self._assignments.keys()):
+            a = self._assignments[tid]
+            med_lab = self._track_median_lab.get(tid)
+            raw_bgr = None
+            d_a = None
+            d_b = None
+            if med_lab is not None:
+                bgr_arr = cv2.cvtColor(np.clip(np.round(med_lab), 0, 255).astype(np.uint8).reshape(1, 1, 3), cv2.COLOR_LAB2BGR)[0, 0]
+                raw_bgr = [int(bgr_arr[0]), int(bgr_arr[1]), int(bgr_arr[2])]
+                if self._centroids_feat is not None:
+                    feat = self._to_feature(med_lab)
+                    d_a = round(float(np.linalg.norm(self._centroids_feat[0] - feat)), 2)
+                    d_b = round(float(np.linalg.norm(self._centroids_feat[1] - feat)), 2)
+            per_track.append({
+                "track_id": tid,
+                "class_id": int(self._track_class.get(tid, -1)),
+                "team_id": a.team_id,
+                "team_label": a.team_label,
+                "n_samples": len(self._track_samples.get(tid, [])),
+                "median_lab": [round(float(v), 2) for v in med_lab] if med_lab is not None else None,
+                "raw_bgr": raw_bgr,
+                "raw_hex": self._bgr_to_hex(tuple(raw_bgr)) if raw_bgr is not None else None,  # type: ignore[arg-type]
+                "display_bgr": list(a.color_bgr),
+                "display_hex": self._bgr_to_hex(a.color_bgr),
+                "dist_to_team_a": d_a,
+                "dist_to_team_b": d_b,
+            })
+
+        payload: dict[str, Any] = {
+            "clustering_mode": "chroma" if self._use_chroma_mode else "luminance",
+            "chroma_spread": round(self._chroma_spread, 3),
+            "total_tracks_classified": len(self._assignments),
+            "teams": teams_summary,
+            "tracks": per_track,
+        }
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        return payload
 
     def classify_player(
         self,
